@@ -10,5 +10,9 @@ COPY requirements-min.txt ./
 RUN pip install --no-cache-dir -r requirements-min.txt
 
 ENV PYTHONPATH=/app/src
+# Which code this image runs; see "Deploy" in readme.md.
+ARG GATEWAY_VERSION=unknown
+ENV GATEWAY_VERSION=$GATEWAY_VERSION
+LABEL org.opencontainers.image.revision=$GATEWAY_VERSION
 EXPOSE 8090
 CMD ["python3", "scripts/ap_gateway.py", "--camera", "192.168.169.1:6123", "--listen", "0.0.0.0", "--port", "8090"]

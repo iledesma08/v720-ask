@@ -1,5 +1,7 @@
 # Camera stack: MJPEG gateway (:8090) + static page (:8000).
-# Run from the repo root:  docker compose -f docker/docker-compose.cam.yml up -d --build
+# Run from the repo root:
+#   GATEWAY_VERSION=$(git describe --always --dirty --exclude '*') \
+#     docker compose -f docker/docker-compose.cam.yml up -d --build
 # Both services share host networking (like adguardhome / nginx-proxy-manager
 # in infra): the gateway must reach 192.168.169.1 through the host's wlan0,
 # and npm + AdGuard already own 80/443/53 on the host.
@@ -13,6 +15,8 @@ services:
     build:
       context: ..
       dockerfile: docker/cam-gateway.Dockerfile
+      args:
+        GATEWAY_VERSION: ${GATEWAY_VERSION:-unknown}
     image: v720-ask/cam-gateway:latest
     container_name: cam-gateway
     network_mode: host

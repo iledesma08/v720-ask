@@ -11,3 +11,5 @@ snapshots/
 *.pyc
 # Local secrets (Telegram bot token / chat id), never commit.
 docker/telegram.env
+# Screenshots from the browser checks.
+tests/browser/out/
