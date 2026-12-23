@@ -1,8 +1,8 @@
 # Web camera passthrough — Pi HOWTO (one page)
 
 Goal: view the camera in the browser via the `:8090` gateway + this page
-(`static/index.html`): live view, snapshots, clips, gallery, PTZ, event
-capture and Telegram alerts. Primary deployment is Docker
+(`static/index.html`): live view with sound, snapshots, clips, recordings,
+PTZ, event capture and Telegram alerts. Primary deployment is Docker
 (`docker-compose.yml`); the manual venv run below is for debugging.
 
 Conventions: `<cam-domain>` (e.g. `camara.lan`), `<pi-lan-ip>` (the Pi's
@@ -13,8 +13,8 @@ LAN address).
 - Pi with free `wlan0` and camera in AP mode (`Nax_*`).
 - Gateway: `scripts/ap_gateway.py` (port **8090**, see `docs/gateway-8090.md`).
 - Nginx Proxy Manager (NPM) on host network, ports 80/443, as front end.
-- The gateway does **not** serve static files: this page must be served from the
-  **same origin** as the `/dev/*` proxy (via NPM or a test front end).
+- The gateway serves the page at `/` itself (`static/index.html`). The page
+  and `/dev/*` come from the **same origin** through NPM.
 
 ## 2. Associate `wlan0` with the camera and verify
 
@@ -47,6 +47,10 @@ The page uses **relative** URLs (`dev/list`, `dev/<uid>/live`,
 `dev/<uid>/snapshot`): it works as long as `/` and `/dev/*` share the
 same origin, which is exactly what this recipe sets up.
 
+A reverse proxy in front must not buffer live audio. In NPM, set
+`proxy_buffering off` for this proxy host. If the proxy buffers
+`/dev/ap-camera/audio-live`, sound arrives late.
+
 ## 5. Test
 
 ```bash
@@ -54,8 +58,64 @@ curl -s http://<cam-domain>/dev/list
 curl -o s.jpg http://<cam-domain>/dev/ap-camera/snapshot && file s.jpg  # → JPEG
 ```
 
-In the browser (PC on LAN): open `http://<cam-domain>/` → you see the camera(s)
-with a live MJPEG `<img>` + *Watch live* and *Snapshot* links.
+In the browser (PC on LAN): open `http://<cam-domain>/`. The page has three
+tabs: Live, Recordings and SD card. Screenshots in this section use drawn
+scenes from a simulated camera.
+
+### Live
+
+![Live tab with the camera feed, Save snapshot and Record 10 s buttons, sound, Reload live and Settings icon buttons, and the movement pad](images/live.png)
+
+The Live tab shows the live MJPEG feed. Save snapshot stores a JPEG.
+Record 10 s records a clip. The icon buttons turn sound on and off, reload
+the live feed, and open settings. Settings open as a side panel.
+
+![Settings side panel open next to the Live feed, with Automatic capture, Camera and Telegram alerts sections](images/settings.png)
+
+Tap or hold a movement pad button to move the camera. Arrow keys also move
+the camera when the pad has focus. Sound shares the live session. It works
+only while the live feed runs, and it is off until you turn it on. If the
+gateway ends the feed, the page notices within about 12 seconds and
+reconnects. If the camera itself drops out, the gateway retries first, and
+the last picture can stay on screen for several minutes. If the page cannot
+connect, it retries at most three times, then shows Reload live.
+
+Some actions pause live video. Recording a clip, SD card work, a test
+alert, and leaving the Live tab stop live video and sound first. Clip
+recording and a test alert start live video again when they finish. SD card
+work and leaving the Live tab stay paused until you return to Live.
+Snapshots, live sound, camera movement, and night vision changes do not
+pause live video.
+
+A browser tab left in the background gives the camera back after a minute,
+unless sound is on, so automatic recording can run. Live video returns when
+you come back to the tab. The end of the settings panel shows which version
+of the code is running.
+
+### Recordings
+
+![Recordings tab with All, Faces, Clips, Photos, Manual, Automatic and From SD filters, a day filter, sort, and recording tiles grouped by day](images/recordings.png)
+
+The Recordings tab lists saved shots, clips and SD files from the Pi,
+grouped by day. Use the filters, the day filter, and sort to narrow the
+list. Click a tile to open it. Tick the checkbox on a tile to select it.
+The selection bar then offers download and delete.
+
+### SD card
+
+![SD card tab with a month calendar and the minute-file list for the selected day](images/sd-card.png)
+
+The SD card tab shows a month calendar. Days with recordings are enabled.
+Pick a day to list its minute-files. Times are in UTC. Save to Pi downloads
+a file to the Pi and transcodes the AVI to a playable mp4 when transcoding
+succeeds.
+
+### Phone
+
+![Live, settings, recordings and SD card on a phone](images/phone.png)
+
+On phones the tabs move to the bottom, the movement pad sits below the
+picture, and settings fill the screen.
 
 ## 6. Ports in use on this Pi (do not step on)
 
@@ -69,14 +129,14 @@ with a live MJPEG `<img>` + *Watch live* and *Snapshot* links.
 ## 7. Notes
 
 - **One viewer at a time:** a second `/live` responds `503 camera busy`.
-  The page reports it and the `img` shows the warning; reload once it is freed.
+  The page shows "Live feed unavailable"; press Reload live once it is freed.
 - Each session closes video (`code 0`) when the client drops (see #10); if you see
   `502 no frame in time`: physical camera reset + one retry.
 - **AdGuard (port 53) reserved** for the future STA mode (see #8):
   do not expose or move 53; the web front end stays on NPM (80/443).
-- Gallery/recordings: live in the page (shots, auto/manual clips, SD
-  browser) and in `GET /dev/shots`; the gallery refreshes itself ~10s
-  after auto-captures land.
+- Recordings: live in the page (shots, auto/manual clips, SD card
+  tab) and in `GET /dev/shots`; the Recordings tab refreshes itself
+  ~10s after auto-captures land.
 - **WiFi link (validated 2026-09-11, #25):** `wlan0` camera-only, -41dBm,
   0% loss idle and under 10s-clip load, no TX retry growth, no gateway
   errors. Occasional ~150ms ping outliers persist with `power_save off` —
@@ -84,7 +144,7 @@ with a live MJPEG `<img>` + *Watch live* and *Snapshot* links.
   indicated. `sudo iw dev wlan0 set power_save off` still recommended
   (resets on reassoc).
 
-## 8. Runtime settings (gear in the Camera tab, #27)
+## 8. Runtime settings (settings side panel on the Live tab, #27)
 
 - `GET /dev/settings` reads, `POST /dev/settings` validates + persists to
   `snapshots/settings.json` (same volume, survives restarts).
@@ -96,7 +156,7 @@ with a live MJPEG `<img>` + *Watch live* and *Snapshot* links.
   `alert_start_hour`/`alert_end_hour` (0–23, Córdoba, overnight wrap),
   `alert_cooldown_sec` (30–3600), `snap_retention_days` (0–365, 0 = forever,
   default 7), `night_ir_mode` (off/on; the camera's On is
-  already automatic).
+  already automatic), `ptz_step_ms` (80–1000, default 200).
 - Workers re-read the file every loop — no restart needed.
 - Saving `night_ir_mode` on/off also drives the IR LED immediately
   (`POST /dev/ap-camera/ir?on=0|1`, #28 phase 1).
