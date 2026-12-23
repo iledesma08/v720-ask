@@ -917,6 +917,33 @@ const G = {
     await day();
     await W(900);
     ok('partial file is not called saved', (await s.ev(`qa('#dayclips button').length`)) == n);
+    const rows = () => s.ev(`$('dayclips').innerText`);
+    const save = () => s.ev(`(q('#dayclips button:not(:disabled)').click(),1)`);
+    const toast = (re) => s.until(`${re}.test($('toast').textContent)`, 4000);
+    await s.until(`q('#dayclips button:not(:disabled)')`);
+    await s.ctl({ sd_flaw: '-gaps' });
+    await save();
+    ok('toast tells gaps and missing KB', await toast('/-gaps\\.mp4 to Pi with gaps, 5 KB missing/'));
+    ok('row says saved with gaps', /saved with gaps/i.test(await rows()));
+    await s.until(`q('#dayclips button:not(:disabled)')`);
+    await s.ctl({ sd_flaw: '-part' });
+    await save();
+    ok('toast tells cut short and missing KB', await toast('/-part\\.mp4 to Pi, cut short, 5 KB missing/'));
+    await s.open();
+    await s.ev(`q('[data-v=v-rpi]').click()`);
+    await s.until(`!!q('.shot[data-name*="-gaps"]')`, 12000);
+    const tile = (x) => s.ev(`q('.shot[data-name*="${x}"]').textContent`);
+    ok('tile says gaps', (await tile('-gaps')).includes('From SD, gaps'));
+    ok('tile says cut short', (await tile('-part')).includes('From SD, cut short'));
+    await s.ev(`q('[data-v=v-sd]').click()`);
+    await W(500);
+    await day();
+    ok('row still says gaps after reload', await s.until(`/saved with gaps/i.test($('dayclips').innerText)`));
+    ok('cut short can be saved again', (await s.ev(`qa('#dayclips button').length`)) == n - 1);
+    const gaps = (await s.ctl()).shots.find((x) => x.includes('-gaps'));
+    await s.ctl({ add: gaps.replace('-gaps', '') });
+    await s.ev(`refreshAllPiShots().then(()=>1)`);
+    ok('a whole copy wins over one with gaps', !/with gaps/i.test(await rows()) && /saved to pi/i.test(await rows()));
   },
   async many(s, ok) {
     const shots = {};

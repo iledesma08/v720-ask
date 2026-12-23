@@ -65,7 +65,8 @@ def reset():
     log.clear()
     CONF.clear()
     # A stalled live stream stays open and sends nothing. noage: an older gateway.
-    S.update(stall=False, noage=False, framed=time.time())
+    # sd_flaw: "-gaps" or "-part", what the next SD downloads come out as.
+    S.update(sd_flaw="", stall=False, noage=False, framed=time.time())
 
 
 reset()
@@ -73,7 +74,7 @@ reset()
 
 def row(n):
     m = re.fullmatch(
-        r"([A-Za-z0-9-]+)-(\d{8})-(\d{6})((?:-\d+|-part|-face|-manual|-auto)*)\.(jpg|mp4|avi)",
+        r"([A-Za-z0-9-]+)-(\d{8})-(\d{6})((?:-\d+|-part|-gaps|-face|-manual|-auto)*)\.(jpg|mp4|avi)",
         n,
     )
     _, d, t, x, e = m.groups()
@@ -176,7 +177,7 @@ class Q(BaseHTTPRequestHandler):
                 S["settings"].update(d["set"])
             if "drop" in d:
                 S["shots"].pop(d["drop"], None)
-            for k in ("fail", "slow", "dates", "shots", "audio_tone"):
+            for k in ("fail", "slow", "dates", "shots", "audio_tone", "sd_flaw"):
                 if k in d:
                     S[k] = d[k]
             if "add" in d:
@@ -394,9 +395,9 @@ class Q(BaseHTTPRequestHandler):
             if not self.camera():
                 return self.out(503, "camera busy", "text/plain")
             time.sleep(0.4)
-            n = f"ap-camera-sd-{q['date']}-{int(q['hours']):02d}{int(q['minute']):02d}00.mp4"
+            n = f"ap-camera-sd-{q['date']}-{int(q['hours']):02d}{int(q['minute']):02d}00{S['sd_flaw']}.mp4"
             S["shots"][n] = "p2"
-            return self.out(200, {"file": n, "bytes": 1048576, "mp4": n})
+            return self.out(200, {"file": n, "bytes": 1048576, "mp4": n, "missing": 4832 if S["sd_flaw"] else 0})
         if r == "/dev/shots":
             return self.out(
                 200,

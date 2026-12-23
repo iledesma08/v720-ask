@@ -118,6 +118,15 @@ Pi, use Córdoba time (UTC-3). Files from before that change keep their UTC
 names. Save to Pi downloads a file to the Pi and transcodes the AVI to a playable mp4 when transcoding
 succeeds.
 
+The camera sometimes leaves out part of a file while sending it. A download
+ends in one of three ways, and the page says which. A whole file reads "Saved
+to Pi". A file of full length with small holes gets `-gaps` in its name and
+reads "Saved with gaps": the lost bytes are zeros, so the picture or sound may
+break for a moment. To try again, delete that copy first. A file that stopped
+early gets `-part` in its name, and its Save to Pi button stays. The message
+after a download gives the missing KB, and the gateway log has one line per
+transfer.
+
 ### Phone
 
 ![Live, settings, recordings and SD card on a phone](images/phone.png)

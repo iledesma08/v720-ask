@@ -10,7 +10,7 @@ from prot_ap import prot_ap
 from prot_udp import prot_udp
 import json
 import time
-from netcl_tcp import HeartbeatSkip
+from netcl_tcp import HeartbeatSkip, LostPlace
 
 
 class v720_ap:
@@ -25,6 +25,7 @@ class v720_ap:
         self.dev_id = None
         self.forward_id = None
         self.last_file_status = None
+        self.last_file_lost = 0
 
     def _rcv(self):
         return self._socket.recv()
@@ -322,6 +323,21 @@ class v720_ap:
                 except OSError:
                     pass
 
+    @staticmethod
+    def _sd_end(pkg: prot_udp) -> str:
+        if pkg.cmd != cmd_udp.P2P_UDP_CMD_JSON:
+            return None
+        try:
+            msg = json.loads(bytes(pkg.payload).decode('utf-8', errors='replace'))
+        except (ValueError, TypeError):
+            return None
+        code = msg.get('code') if isinstance(msg, dict) else None
+        if code == cmd_udp.CODE_SDCARD_RSP_MEDIA_STREAM_END:
+            return 'end_411'
+        if code == cmd_udp.CODE_SDCARD_RSP_STOP_STREAM:
+            return 'stop_409'
+        return None
+
     def _recv_sd_stream(self, on_avi: callable, *,
                         idle_timeout: float, total_timeout: float) -> str:
         raw_sock = getattr(self._socket, '_socket', None)
@@ -357,6 +373,12 @@ class v720_ap:
             while True:
                 now = time.monotonic()
                 if now - last_progress >= idle_timeout or now - started >= total_timeout:
+                    while held := self._socket.held_file():
+                        pkg = prot_udp.resp(held)
+                        if pkg.cmd == cmd_udp.P2P_UDP_CMD_AVI:
+                            on_avi(pkg)
+                        elif end := self._sd_end(pkg):
+                            return end
                     return 'timeout'
                 if now - last_heartbeat >= self.SD_HEARTBEAT_INTERVAL:
                     try:
@@ -367,7 +389,7 @@ class v720_ap:
                     last_heartbeat = now
 
                 try:
-                    _bf = self._rcv()
+                    _bf = self._socket.recv_file()
                 except timeout:
                     if pending:
                         if not _flush_confirm():
@@ -376,6 +398,9 @@ class v720_ap:
                     continue
                 except HeartbeatSkip:
                     continue
+                except LostPlace as exc:
+                    self._socket.warn('SD file: %s', exc)
+                    return 'bad_header'
                 except OSError:
                     return 'error'
 
@@ -391,18 +416,8 @@ class v720_ap:
                     last_progress = now
                     pending.append(pkg._pkg_id)
                     on_avi(pkg)
-                elif pkg.cmd == cmd_udp.P2P_UDP_CMD_JSON:
-                    try:
-                        msg = json.loads(
-                            bytes(pkg.payload).decode('utf-8', errors='replace'))
-                    except (ValueError, TypeError):
-                        msg = None
-                    if isinstance(msg, dict):
-                        code = msg.get('code')
-                        if code == cmd_udp.CODE_SDCARD_RSP_MEDIA_STREAM_END:
-                            return 'end_411'
-                        if code == cmd_udp.CODE_SDCARD_RSP_STOP_STREAM:
-                            return 'stop_409'
+                elif end := self._sd_end(pkg):
+                    return end
 
                 if pending and now - last_confirm >= self.SD_CONFIRM_INTERVAL:
                     if not _flush_confirm():
@@ -420,6 +435,8 @@ class v720_ap:
                  idle_timeout: float = SD_IDLE_TIMEOUT,
                  total_timeout: float = SD_TOTAL_TIMEOUT):
         self.last_file_status = None
+        self.last_file_lost = 0  # bytes of the result that never arrived (zeros)
+        self._socket.start_file()
         req = prot_json_udp(json={
             'code': cmd_udp.CODE_SDCARD_REQ_START_STREAM,
             'devTarget': prot_json_udp.DEFAULT_DEV_TARGET,
@@ -436,11 +453,21 @@ class v720_ap:
         r = self._wait_sd_start(min(15.0, idle_timeout))
         if r is not None and 'status' in r.json and r.json['status'] == 200:
             ret = bytearray()
+            last_id = full = None
 
             def on_avi(pkg: prot_udp):
+                nonlocal last_id, full
+                if last_id is None:
+                    last_id, full = pkg._pkg_id - 1, pkg._len
+                if pkg._pkg_id <= last_id:
+                    return
+                before = (pkg._pkg_id - last_id - 1) * full
+                after = pkg._len - len(pkg.payload)
+                last_id = pkg._pkg_id
+                self.last_file_lost += before + after
                 if on_pkg_recv is not None and callable(on_pkg_recv):
                     on_pkg_recv(pkg._pkg_id, len(pkg.payload))
-                ret.extend(pkg.payload)
+                ret.extend(bytes(before) + pkg.payload + bytes(after))
 
             self.last_file_status = self._recv_sd_stream(
                 on_avi,
