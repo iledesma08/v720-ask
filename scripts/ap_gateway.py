@@ -1799,13 +1799,25 @@ class Handler(BaseHTTPRequestHandler):
             info = cam.avi_file_info(date, hours, minute) or {}
             want = info.get("fileSize", -1)
             info_data, data = cam.get_file(date, hours, minute) or (None, None)
+            status = getattr(cam, "last_file_status", None)
             if data is None:
                 return ("error", "empty transfer", 0, want)
+            if len(data) == 0:
+                return ("short", 0, want, status)
             base = f"{UID}-sd-{date:08d}-{hours:02d}{minute:02d}00"
-            if want and want > 0 and len(data) < want:
+            if want and want > 0:
+                incomplete = len(data) < want
+                if not incomplete and status is not None and status != "end_411":
+                    log("ap-gateway").warn(
+                        "sd: %s reached %d/%d bytes without 411 (status=%s)",
+                        base, len(data), want, status,
+                    )
+            else:
+                incomplete = status is not None and status != "end_411"
+            if incomplete:
                 if len(data) < 262144:
                     # Too short to be useful: report, don't keep a stub.
-                    return ("short", len(data), want)
+                    return ("short", len(data), want, status)
                 name = base + "-part.avi"  # firmware wall ~1MB, keep prefix
             else:
                 name = base + ".avi"
@@ -1828,10 +1840,19 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(b"camera busy")
             return
         if isinstance(res, tuple):
-            kind, got, want = res[0], res[1], res[2] if len(res) > 2 else -1
-            msg = (f"camera sent {got} of {want} bytes; "
-                   f"retry once the live feed is fully stopped"
-                   if kind == "short" else f"transfer error: {got}")
+            kind = res[0]
+            got = res[1]
+            want = res[2] if len(res) > 2 else -1
+            reason = res[3] if len(res) > 3 else None
+            if kind == "short":
+                size_part = (f"{got} of {want} bytes"
+                             if want and want > 0 else f"{got} bytes")
+                detail = (f" ({reason})"
+                          if reason and reason != "end_411" else "")
+                msg = (f"camera sent {size_part}{detail}; "
+                       f"retry once the live feed is fully stopped")
+            else:
+                msg = f"transfer error: {got}"
             self._send(502, "text/plain", len(msg),
                        [("Connection", "close")])
             self.wfile.write(msg.encode())
