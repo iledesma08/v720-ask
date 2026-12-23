@@ -1,0 +1,985 @@
+// node check.mjs [page] : drives the page in Chromium against mock_gateway.py, one browser per group
+import { spawn } from 'node:child_process';
+import { rmSync, mkdtempSync, writeFileSync, mkdirSync } from 'node:fs';
+import { createServer } from 'node:net';
+import { tmpdir } from 'node:os';
+const H = import.meta.dirname,
+  page = process.argv[2] || H + '/../../static/index.html',
+  only = process.argv[3];
+mkdirSync(H + '/out', { recursive: true });
+const W = (ms) => new Promise((r) => setTimeout(r, ms));
+let bad = 0,
+  good = 0;
+const freePort = () =>
+  new Promise((done) => {
+    const probe = createServer().listen(0, '127.0.0.1', () => {
+      const { port } = probe.address();
+      probe.close(() => done(port));
+    });
+  });
+async function session(w, h, mobile) {
+  const port = await freePort(),
+    debugPort = await freePort();
+  const srv = spawn('python3', [H + '/mock_gateway.py', port, page], {
+    stdio: ['ignore', 'ignore', 'inherit'],
+  });
+  const prof = mkdtempSync(tmpdir() + '/cam-');
+  const br = spawn(
+    'chromium',
+    [
+      '--headless=new',
+      '--no-sandbox',
+      '--disable-gpu',
+      '--hide-scrollbars',
+      '--autoplay-policy=no-user-gesture-required',
+      '--mute-audio',
+      '--password-store=basic',
+      '--remote-debugging-port=' + debugPort,
+      '--user-data-dir=' + prof,
+      'about:blank',
+    ],
+    { stdio: 'ignore' },
+  );
+  const kill = () => {
+    srv.kill();
+    // Chromium's children can still write for a moment after it exits.
+    br.once('exit', () =>
+      setTimeout(() => rmSync(prof, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }), 400),
+    );
+    br.kill();
+  };
+  let t;
+  for (let i = 0; i < 80 && !t; i++) {
+    await W(200);
+    t = await fetch(`http://127.0.0.1:${debugPort}/json`)
+      .then((r) => r.json())
+      .then((l) => l.find((x) => x.type == 'page'))
+      .catch(() => 0);
+  }
+  const ws = new WebSocket(t.webSocketDebuggerUrl);
+  await new Promise((r) => (ws.onopen = r));
+  let id = 0;
+  const wait = {},
+    errs = [],
+    ext = [],
+    dialogs = [];
+  ws.onmessage = (e) => {
+    const m = JSON.parse(e.data);
+    if (m.id) wait[m.id]?.(m);
+    if (m.method == 'Runtime.exceptionThrown')
+      errs.push(m.params.exceptionDetails.exception?.description || m.params.exceptionDetails.text);
+    if (
+      m.method == 'Network.requestWillBeSent' &&
+      !/^(data|blob|about)|127\.0\.0\.1/.test(m.params.request.url)
+    )
+      ext.push(m.params.request.url);
+    if (m.method == 'Page.javascriptDialogOpening') {
+      dialogs.push(m.params.message);
+      cmd('Page.handleJavaScriptDialog', { accept: true });
+    }
+  };
+  const cmd = (method, params = {}) =>
+    new Promise((r, no) => {
+      const k = setTimeout(
+        () => no(Error('no answer: ' + method + ' ' + (params.expression || '').slice(180, 330))),
+        15000,
+      );
+      wait[++id] = (m) => {
+        clearTimeout(k);
+        r(m.result || m);
+      };
+      ws.send(JSON.stringify({ id, method, params }));
+    });
+  for (const d of ['Runtime', 'Network', 'Page']) await cmd(d + '.enable');
+  await cmd('Emulation.setDeviceMetricsOverride', {
+    width: w,
+    height: h,
+    deviceScaleFactor: mobile ? 2 : 1,
+    mobile: !!mobile,
+  });
+  const ev = async (x) => {
+    const r = await cmd('Runtime.evaluate', {
+      expression: `(async()=>{const $=i=>document.getElementById(i),q=s=>document.querySelector(s),qa=s=>[...document.querySelectorAll(s)],vis=e=>!!e&&e.checkVisibility({visibilityProperty:true,opacityProperty:true});return (${x})})()`,
+      awaitPromise: true,
+      returnByValue: true,
+      userGesture: true,
+    });
+    if (r.exceptionDetails) throw Error(r.exceptionDetails.exception?.description + ' in ' + x);
+    return r.result?.value;
+  };
+  const ctl = (b) =>
+    fetch(`http://127.0.0.1:${port}/_ctl`, { method: 'POST', body: JSON.stringify(b || {}) }).then((r) =>
+      r.json(),
+    );
+  const until = async (x, ms = 5000) => {
+    for (const e = Date.now() + ms; Date.now() < e; await W(80)) if (await ev(x)) return true;
+    return false;
+  };
+  const box = (s) =>
+    ev(
+      `(()=>{const e=q(${JSON.stringify(s)});e.scrollIntoView({block:'nearest'});const b=e.getBoundingClientRect();return [b.x+b.width/2,b.y+b.height/2]})()`,
+    );
+  const mouse = (type, p, x = {}) =>
+    cmd('Input.dispatchMouseEvent', {
+      type,
+      x: p[0],
+      y: p[1],
+      button: 'left',
+      buttons: type == 'mouseReleased' ? 0 : 1,
+      clickCount: 1,
+      ...x,
+    });
+  const click = async (s) => {
+    const p = await box(s);
+    await mouse('mousePressed', p);
+    await mouse('mouseReleased', p);
+  };
+  const key = async (k, type) => {
+    const c = { Escape: 27, ArrowUp: 38, Enter: 13 }[k];
+    for (const y of type ? [type] : ['keyDown', 'keyUp'])
+      await cmd('Input.dispatchKeyEvent', {
+        type: y,
+        key: k,
+        code: k,
+        windowsVirtualKeyCode: c,
+        ...(k == 'Enter' && y == 'keyDown' ? { text: '\r' } : {}),
+      });
+  };
+  const open = async () => {
+    await cmd('Page.navigate', { url: `http://127.0.0.1:${port}/` });
+    await until(`document.readyState=='complete'||$('groups')`);
+    return until(`$('groups')&&qa('.shot').length`);
+  };
+  const shot = async (n) =>
+    writeFileSync(
+      `${H}/out/${n}.png`,
+      Buffer.from((await cmd('Page.captureScreenshot', { format: 'png' })).data, 'base64'),
+    );
+  return { ev, ctl, until, click, mouse, box, key, open, shot, cmd, kill, errs, ext, dialogs };
+}
+const G = {
+  async live(s, ok) {
+    await s.open();
+    await s.until(`$('live').naturalWidth>0`);
+    let l = (await s.ctl()).log,
+      i = (p) => l.findIndex((x) => x.p.endsWith(p));
+    ok(
+      'SD dates finish before live',
+      l.findIndex((x) => x.m == 'DONE' && x.p.endsWith('sd/dates')) >= 0 &&
+        l.findIndex((x) => x.m == 'DONE') < i('/live'),
+    );
+    ok('live shows frames', await s.ev(`$('live').naturalWidth>0`));
+    await s.shot('live');
+    await s.ctl({ clear: 1 });
+    await s.click('#save');
+    ok('snapshot confirmed', await s.until(`vis($('toast'))&&/sav/i.test($('toast').textContent)`));
+    l = await s.ctl();
+    ok('snapshot keeps live', l.live == 1 && l.log.some((x) => x.p.endsWith('snapshot') && x.q.save == '1'));
+    await s.click('#audio-toggle');
+    await W(800);
+    l = await s.ctl();
+    ok('audio starts with live kept', l.live == 1 && l.log.some((x) => x.p.endsWith('audio-live')));
+    await s.ctl({ clear: 1 });
+    await s.ev(`($('record').click(),$('record').click(),1)`);
+    await W(700);
+    await s.shot('recording');
+    ok('countdown visible', await s.ev(`vis($('countdown'))`));
+    await W(3500);
+    l = await s.ctl();
+    const c = l.log.filter((x) => x.m == 'POST' && x.p.endsWith('/clip'));
+    ok('double click records once', c.length == 1);
+    ok('recording succeeded', await s.ev(`!vis($('countdown'))&&!vis($('error'))`));
+    ok('live resumes after clip', l.live == 1);
+    ok(
+      'audio stopped for clip',
+      l.log.some((x) => x.m == 'END'),
+    );
+    await s.ctl({ fail: { snapshot: 502 } });
+    await s.click('#save');
+    ok('error banner', await s.until(`vis($('error'))&&$('error').textContent.length>15`));
+    await s.shot('error');
+    await s.ctl({ fail: {} });
+    await s.click('#save');
+    ok('next action clears error', await s.until(`!vis($('error'))`));
+    await s.ev(`q('[data-v=v-rpi]').click()`);
+    await W(500);
+    ok('leaving Live frees camera', (await s.ctl()).live == 0);
+    await s.ev(`q('[data-v=v-cam]').click()`);
+    await W(900);
+    ok('returning resumes live', (await s.ctl()).live == 1);
+    await s.ev(`$('record').click()`);
+    await W(300);
+    await s.ev(`q('[data-v=v-rpi]').click()`);
+    await W(3500);
+    ok('clip ending off Live does not resume', (await s.ctl()).live == 0);
+  },
+  async poll(s, ok) {
+    await s.open();
+    await s.until(`$('live').naturalWidth>0`);
+    await s.until(`$('dot').textContent=='Live'`);
+    await s.ctl({ fail: { '/dev/list': 503 } });
+    await s.ev(`pollState().then(()=>1)`);
+    ok(
+      'one failed status check keeps the picture',
+      await s.ev(`vis($('live'))&&!vis($('live-state'))&&$('dot').textContent=='Live'`),
+    );
+    await s.ev(`pollState().then(()=>1)`);
+    ok(
+      'two in a row report offline',
+      await s.ev(`!vis($('live'))&&/offline/i.test($('live-state').textContent)`),
+    );
+    await s.ctl({ fail: {}, clear: 1 });
+    await s.ev(`pollState().then(()=>1)`);
+    ok(
+      'recovery opens a new stream',
+      (await s.until(`vis($('live'))&&$('live').naturalWidth>0&&$('dot').textContent=='Live'`, 8000)) &&
+        (await s.ctl()).log.some((x) => x.p.endsWith('/live')),
+    );
+    await s.ev(`pollState().then(()=>1)`);
+    await s.ev(`q('[data-v=v-rpi]').click()`);
+    ok(
+      'own live is not reported as another viewer, got ' + (await s.ev(`$('dot').textContent`)),
+      await s.ev(`$('dot').textContent=='Online'`),
+    );
+    ok(
+      'all clip thumbnails draw',
+      await s.until(`qa('.shot video').length>3&&qa('.shot video').every(v=>v.readyState>=2)`, 9000),
+    );
+    await s.shot('recordings-loaded');
+  },
+  async recovery(s, ok) {
+    const live = () => s.until(`$('live').naturalWidth>0&&$('dot').textContent=='Live'`, 8000);
+    await s.open();
+    await live();
+    await s.ctl({ end: 1, clear: 1 });
+    await W(400);
+    ok('mock really ended the stream', (await s.ctl()).live == 0);
+    await s.ev(`pollState().then(()=>1)`);
+    await W(3500);
+    ok('silently ended stream is reopened', (await s.ctl()).live == 1 && (await live()));
+    await s.ctl({ clear: 1 });
+    await s.ev(`pollState().then(()=>1)`);
+    await W(2500);
+    ok('healthy stream is left alone', !(await s.ctl()).log.some((x) => x.p.endsWith('/live')));
+    await s.ev(`$('record').click()`);
+    await W(500);
+    await s.ev(`pollState().then(()=>1)`);
+    ok('poll during clip saw the clip', await s.ev(`cam.gatewayBusy=='clip'`));
+    ok(
+      'status is Live once live returns, got ' + (await s.ev(`$('dot').textContent`)),
+      (await s.until(`cam.liveState=='streaming'&&!cam.ops.length`, 8000)) &&
+        (await s.ev(`$('dot').textContent=='Live'`)),
+    );
+    const on = `qa('#cal button:not(:disabled)')`;
+    await s.ev(`q('[data-v=v-sd]').click()`);
+    await W(400);
+    await s.ctl({ slow: { 'sd/files': 1.5 } });
+    await s.ev(`(${on}.at(-1).click(),1)`);
+    await W(200);
+    await s.ev(`(${on}.at(-2).click(),1)`);
+    await W(200);
+    await s.ev(`q('[data-v=v-rpi]').click()`);
+    await W(2200);
+    await s.ctl({ slow: {} });
+    await s.ev(`q('[data-v=v-sd]').click()`);
+    ok('queued SD day loads on return', await s.until(`qa('#dayclips button').length>1`, 4000));
+    await s.ev(`q('[data-v=v-rpi]').click()`);
+    await W(500);
+    await s.ctl({ slow: { '/dev/shots?day': 1.5 } });
+    await s.ev(`($('day-filter').selectedIndex=1,$('day-filter').onchange(),1)`);
+    await W(200);
+    await s.ctl({ slow: {}, fail: { '/dev/shots?day': 500 } });
+    await s.ev(`(fetchShots({background:true}),1)`);
+    await W(200);
+    await s.ctl({ fail: {}, slow: {} });
+    await W(3200);
+    ok('background refresh does not cancel a day filter', await s.ev(`qa('.shot[data-name]').length>0`));
+    ok('no camera conflicts', !(await s.ctl()).conflicts.length);
+  },
+  async hidden(s, ok) {
+    const hide = (h) =>
+        s.ev(
+          `(Object.defineProperty(document,'hidden',{configurable:true,get:()=>${h}}),document.dispatchEvent(new Event('visibilitychange')),1)`,
+        ),
+      n = async () => (await s.ctl()).live;
+    await s.open();
+    await s.until(`$('live').naturalWidth>0`);
+    ok('released after a minute', await s.ev(`HIDDEN_RELEASE_MS==60000`));
+    await s.ev(`(HIDDEN_RELEASE_MS=600,1)`);
+    await hide(true);
+    await W(200);
+    await hide(false);
+    await W(900);
+    ok('a short look away keeps live', (await n()) == 1);
+    await hide(true);
+    await W(1200);
+    ok('background tab frees the camera', (await n()) == 0);
+    await s.ev(`pollState().then(()=>1)`);
+    await W(500);
+    ok('polling does not take it back', (await n()) == 0);
+    await hide(false);
+    ok(
+      'live returns with the tab',
+      (await s.until(`$('live').naturalWidth>0&&cam.liveState=='streaming'`)) && (await n()) == 1,
+    );
+    await s.click('#audio-toggle');
+    await W(600);
+    await hide(true);
+    await W(1500);
+    ok('sound keeps live', (await n()) == 1);
+    await s.ev(`(stopAudio(),1)`);
+    await W(1300);
+    ok('freed once sound stops', (await n()) == 0);
+    await hide(false);
+    await W(600);
+    await s.ev(`$('record').click()`);
+    await W(300);
+    await hide(true);
+    await W(3500);
+    ok('clip ending in a background tab does not resume live', (await n()) == 0);
+    await hide(false);
+    await W(800);
+    ok('live back after that', (await n()) == 1);
+    await s.ev(`$('cfg-toggle').click()`);
+    await W(300);
+    ok(
+      'version shown in settings',
+      await s.ev(`vis($('cfg-version'))&&/abc1234/.test($('cfg-version').textContent)`),
+    );
+    await s.ev(`(window.dispatchEvent(new Event('pagehide')),1)`);
+    await W(500);
+    ok('leaving the page frees the camera', (await n()) == 0);
+    await s.ev(`(window.dispatchEvent(new Event('pageshow')),1)`);
+    ok('coming back resumes live', (await s.until(`cam.liveState=='streaming'`)) && (await n()) == 1);
+    ok('no camera conflicts', !(await s.ctl()).conflicts.length);
+  },
+  async retry(s, ok) {
+    await s.ctl({ fail: { '/live': 503 } });
+    await s.open();
+    await W(9500);
+    const a = (await s.ctl()).log.filter((x) => x.p.endsWith('/live')).length;
+    ok('initial try plus 3 retries, got ' + a, a == 4);
+    await s.shot('offline');
+    ok('failure explained', await s.ev(`/reload|try/i.test(q('main').innerText)`));
+    await s.ctl({ fail: {} });
+    await s.ev(`$('reload-live').click()`);
+    await W(1000);
+    ok('Reload recovers', (await s.ctl()).live == 1);
+  },
+  async ptz(s, ok) {
+    await s.open();
+    await s.until(`$('live').naturalWidth>0`);
+    await W(300);
+    const ptz = async () => (await s.ctl()).log.filter((x) => x.p.endsWith('/ptz'));
+    const b = (d) => s.box(`#pad [data-dir="${d}"]`);
+    await s.ctl({ clear: 1 });
+    let p = await b(1);
+    await s.mouse('mousePressed', p);
+    await W(1300);
+    await s.mouse('mouseReleased', p);
+    await W(700);
+    let n = await ptz();
+    await W(900);
+    ok('hold repeats, got ' + n.length, n.length >= 2 && n.length <= 8);
+    ok('stops on release', (await ptz()).length == n.length);
+    ok(
+      'uses saved step',
+      n.every((x) => +x.q.ms == 200 && x.q.dir == '1'),
+    );
+    await s.ctl({ clear: 1 });
+    await s.mouse('mousePressed', p);
+    await W(100);
+    await s.mouse('mouseMoved', [5, 300]);
+    await s.mouse('mouseReleased', [5, 300]);
+    await W(400);
+    n = (await ptz()).length;
+    await W(1200);
+    ok('release outside stops', (await ptz()).length == n);
+    await s.ctl({ clear: 1 });
+    await s.mouse('mousePressed', p);
+    await W(100);
+    await s.ev(`(window.dispatchEvent(new Event('blur')),1)`);
+    await W(300);
+    n = (await ptz()).length;
+    await W(1200);
+    ok('window blur stops', (await ptz()).length == n);
+    await s.mouse('mouseReleased', p);
+    await s.ctl({ clear: 1 });
+    await s.click('#pad [data-dir="0"]');
+    await W(300);
+    n = await ptz();
+    ok('center once at 80 ms', n.length == 1 && n[0].q.ms == '80' && n[0].q.dir == '0');
+    await s.ctl({ clear: 1 });
+    await s.ev(`($('pad').querySelector('[data-dir="3"]').focus(),1)`);
+    await s.key('Enter');
+    await W(400);
+    n = await ptz();
+    ok('Enter moves up once, got ' + n.length, n.length == 1 && n[0].q.dir == '3');
+    await s.ctl({ clear: 1 });
+    await s.key('ArrowUp', 'keyDown');
+    await W(900);
+    await s.key('ArrowUp', 'keyUp');
+    await W(500);
+    n = (await ptz()).length;
+    await W(900);
+    ok('arrow key hold moves then stops, got ' + n, n >= 1 && (await ptz()).length == n);
+    await s.ev(`($('cfg-toggle').click(),1)`);
+    await W(500);
+    await s.ev(`($('cfg-ptzstep').value=1000,$('cfg-save').click(),1)`);
+    await W(700);
+    await s.ev(`($('settings').hidden||$('cfg-toggle').click(),1)`);
+    await W(300);
+    await s.ctl({ clear: 1 });
+    p = await b(2);
+    await s.mouse('mousePressed', p);
+    await W(2600);
+    await s.mouse('mouseReleased', p);
+    n = await ptz();
+    ok(
+      '1000 ms steps never overlap',
+      n.length >= 2 && n.every((x, i) => !i || x.t - n[i - 1].t >= 980) && n[0].q.ms == '1000',
+    );
+    await W(1200);
+    await s.ev(`(PTZ_TIMEOUT_MS=500,1)`);
+    await s.ctl({ clear: 1, slow: { '/ptz': 3 } });
+    await s.click('#pad [data-dir="0"]');
+    await W(900);
+    ok('lost reply is reported', await s.ev(`vis($('error'))`));
+    await s.ctl({ slow: {}, clear: 1 });
+    await s.click('#pad [data-dir="0"]');
+    await W(400);
+    ok('pad works after a lost reply', (await ptz()).length == 1);
+  },
+  async settings(s, ok) {
+    await s.open();
+    await s.click('#cfg-toggle');
+    await s.until(`vis($('settings'))&&$('cfg-clipsec').value=='10'`);
+    await W(200);
+    await s.shot('settings');
+    ok(
+      'values loaded',
+      await s.ev(`$('cfg-ptzstep').value=='200'&&$('cfg-enabled').checked&&$('cfg-mode').value=='clips'`),
+    );
+    ok(
+      'every field labelled',
+      await s.ev(
+        `qa('#settings input,#settings select').every(e=>e.labels.length||e.getAttribute('aria-label'))`,
+      ),
+    );
+    ok(
+      'PTZ clear of the panel',
+      await s.ev(`$('pad').getBoundingClientRect().right<=$('settings').getBoundingClientRect().left+1`),
+    );
+    await s.ctl({ clear: 1 });
+    await s.ev(`($('cfg-clipsec').value=999,$('cfg-save').click(),1)`);
+    await W(400);
+    ok('invalid value not sent', !(await s.ctl()).log.some((x) => x.m == 'POST' && x.p == '/dev/settings'));
+    await s.ev(
+      `($('cfg-clipsec').value=15,$('cfg-night').value='on',$('cfg-tg').checked=true,$('cfg-save').click(),1)`,
+    );
+    await W(700);
+    const l = await s.ctl(),
+      b = JSON.parse(l.log.find((x) => x.m == 'POST' && x.p == '/dev/settings')?.body || '{}');
+    ok(
+      'all 14 settings sent',
+      Object.keys(b).length == 14 &&
+        b.clip_sec === 15 &&
+        b.telegram_enabled === true &&
+        b.night_ir_mode === 'on' &&
+        b.alert_start_hour === 0,
+    );
+    ok(
+      'night vision applied',
+      l.log.some((x) => x.p.endsWith('/ir') && x.q.on == '1'),
+    );
+    ok('saving keeps live', l.live == 1);
+    await s.ctl({ clear: 1 });
+    await s.click('#cfg-tg-test');
+    await W(1500);
+    const k = await s.ctl();
+    ok('test alert frees then resumes live', k.log.some((x) => x.p.endsWith('alerts/test')) && k.live == 1);
+    ok('test result shown', await s.ev(`/sent/i.test($('settings').innerText)`));
+    await s.ev(`($('cfg-enabled').checked||$('cfg-enabled').click(),$('cfg-enabled').click(),1)`);
+    ok('auto fields hide when off', await s.ev(`!vis($('cfg-clipsec'))`));
+    await s.ev(`($('cfg-ptzstep').focus(),1)`);
+    await s.key('Escape');
+    await W(300);
+    ok(
+      'Escape closes and returns focus',
+      await s.ev(`!vis($('settings'))&&document.activeElement.id=='cfg-toggle'`),
+    );
+  },
+  async gallery(s, ok) {
+    await s.open();
+    await s.ev(`q('[data-v=v-rpi]').click()`);
+    await W(900);
+    const N = 'qa(".shot").length';
+    ok('13 items, got ' + (await s.ev(N)), (await s.ev(N)) == 13);
+    await s.shot('recordings-idle');
+    ok('selection bar hidden', await s.ev(`!vis($('selbar'))`));
+    await s.ev(`(q('.shot[data-name$=".mp4"] .open').click(),1)`);
+    ok('viewer opens', await s.until(`$('viewer').open`));
+    await W(500);
+    ok('video plays with controls', await s.ev(`(v=>v&&v.controls&&!v.error)(q('#viewer video'))`));
+    await s.shot('viewer');
+    await s.key('Escape');
+    await W(300);
+    ok(
+      'Escape stops playback, no selection',
+      await s.ev(`!$('viewer').open&&!(q('#viewer video')&&!q('#viewer video').paused)&&!vis($('selbar'))`),
+    );
+    await s.ev(`(q('.shot[data-name$=".avi"] .open').click(),1)`);
+    await W(300);
+    ok('avi offers download', await s.ev(`!!q('#viewer a[download]')`));
+    await s.key('Escape');
+    const c = { face: 3, file: 1 };
+    for (const f in c) {
+      await s.ev(`(q('#tools [data-f=${f}]').click(),1)`);
+      await W(500);
+      ok(`filter ${f}, got ` + (await s.ev(N)), (await s.ev(N)) == c[f]);
+    }
+    await s.ev(`(q('#tools [data-f=all]').click(),1)`);
+    await W(400);
+    const days = await s.ev(`[...$('day-filter').options].map(o=>o.value)`);
+    ok('All days plus 3', days.length == 4);
+    await s.ev(
+      `($('day-filter').value=${JSON.stringify(days[2])},$('day-filter').dispatchEvent(new Event('change',{bubbles:true})),1)`,
+    );
+    await W(500);
+    const d = await s.ev(N);
+    ok('day filter works, got ' + d, d > 0 && d < 13 && (await s.ev(`$('day-filter').options.length==4`)));
+    await s.ev(`($('sort').value='big',$('sort').dispatchEvent(new Event('change',{bubbles:true})),1)`);
+    await W(500);
+    ok('sorting keeps the day', (await s.ev(N)) == d);
+    await s.ctl({
+      add:
+        'ap-camera-' +
+        new Date(Date.now() - new Date().getTimezoneOffset() * 6e4)
+          .toISOString()
+          .slice(0, 10)
+          .replaceAll('-', '') +
+        '-235959-auto.jpg',
+    });
+    await W(10800);
+    ok('refresh keeps the day', (await s.ev(N)) == d);
+    await s.ev(
+      `($('day-filter').selectedIndex=0,$('day-filter').dispatchEvent(new Event('change',{bubbles:true})),1)`,
+    );
+    await W(500);
+    ok('refresh finds new item', (await s.ev(N)) == 14);
+    await s.ev(`($('sort').value='new',$('sort').dispatchEvent(new Event('change',{bubbles:true})),1)`);
+    await W(400);
+    await s.ev(`(qa('.shot input[type=checkbox]').slice(1,3).forEach(e=>e.click()),1)`);
+    await W(200);
+    ok('two selected', await s.ev(`vis($('selbar'))&&/2/.test($('selbar').innerText)`));
+    await s.shot('recordings');
+    await s.ctl({ fail: { 'manual.jpg': 500 } });
+    await s.ev(`($('selall').click(),1)`);
+    await W(200);
+    await s.ev(`($('del').click(),1)`);
+    await W(1200);
+    const left = (await s.ctl()).shots.length;
+    ok('delete asks first', s.dialogs.length == 1 || (await s.ev(`!!q('dialog[open]')`)));
+    ok(
+      'failed deletes reported and kept selected, left ' + left,
+      left == 3 &&
+        (await s.ev(`vis($('error'))&&/3/.test($('error').innerText)&&qa('.shot input:checked').length==3`)),
+    );
+    await s.ctl({ fail: {}, shots: {} });
+    await s.ev(`($('selclear').click(),q('#tools [data-f=all]').click(),1)`);
+    await W(700);
+    ok('empty state', await s.until(`qa('.shot').length==0&&$('groups').innerText.trim().length>10`, 11000));
+    await s.shot('empty');
+  },
+  async sd(s, ok) {
+    await s.open();
+    await W(400);
+    await s.ev(`q('[data-v=v-sd]').click()`);
+    await W(500);
+    ok('live off on SD tab', (await s.ctl()).live == 0);
+    const on = `qa('#cal button:not(:disabled)')`;
+    ok('days enabled', await s.ev(on + '.length>0'));
+    await s.ev(`(${on}.at(-1).click(),1)`);
+    ok('files listed', await s.until(`qa('#dayclips button').length>2`));
+    ok(
+      'day marked for screen readers',
+      await s.ev(`!!q('#cal [aria-pressed=true]')&&!!q('#cal button').getAttribute('aria-label')`),
+    );
+    await s.ev(`(qa('#dayclips button')[1].click(),1)`);
+    ok('saved to Pi shown', await s.until(`/saved to pi/i.test($('dayclips').innerText)`));
+    await s.shot('sd');
+    await s.ctl({ fail: { 'sd/download': 502 } });
+    await s.ev(`(q('#dayclips button:not(:disabled)').click(),1)`);
+    ok('failure visible on this tab', await s.until(`vis($('error'))`));
+    await s.ctl({ fail: {} });
+    await s.ctl({ slow: { 'sd/files?date=': 0 } });
+    await s.ev(`($('mprev').click(),$('mnext').click(),1)`);
+    await W(300);
+    const ds = await s.ev(on + '.length');
+    if (ds > 1) {
+      const a = await s.ev(on + `.at(-1).textContent`),
+        b = await s.ev(on + `.at(-2).textContent`);
+      await s.ctl({ slow: { 'sd/files': 1 } });
+      await s.ev(`(${on}.at(-1).click(),1)`);
+      await W(300);
+      await s.ctl({ slow: {} });
+      await s.ev(`(${on}.at(-2)?.click(),1)`);
+      await W(2200);
+      ok(
+        'slow answer ignored',
+        (await s.ev(`q('#cal [aria-pressed=true]').textContent`)) == b ||
+          (await s.ev(`q('#cal [aria-pressed=true]').textContent`)) == a,
+      );
+    }
+  },
+  async sdfail(s, ok) {
+    await s.ctl({ fail: { 'sd/dates': 503 } });
+    await s.open();
+    await W(300);
+    await s.ctl({ fail: {} });
+    await s.ev(`q('[data-v=v-sd]').click()`);
+    await W(900);
+    const n = `qa('#cal button:not(:disabled)').length`;
+    if (!(await s.ev(n)))
+      await s.ev(`(qa('#v-sd button').find(b=>/try|retry|reload/i.test(b.textContent))?.click(),1)`);
+    ok('SD dates recover after a failed start', await s.until(n + '>0'));
+  },
+  async races(s, ok) {
+    const go = (v) => s.ev(`q('[data-v=v-${v}]').click()`),
+      conf = async (m) => {
+        const c = (await s.ctl()).conflicts;
+        ok(m + (c.length ? ' ' + c[0] : ''), !c.length);
+      };
+    await s.ctl({ slow: { 'sd/dates': 1.5 } });
+    await s.cmd('Page.navigate', { url: 'about:blank' });
+    const o = s.open();
+    for (let i = 0; i < 60 && !(await s.ctl()).log.some((x) => x.p.endsWith('sd/dates')); i++) await W(50);
+    await W(150);
+    await go('rpi').catch(() => {});
+    await W(150);
+    await go('cam').catch(() => {});
+    await o;
+    await W(2600);
+    await conf('boot: live waits for SD dates to finish');
+    ok('live runs after boot', (await s.ctl()).live == 1);
+    await s.ctl({ slow: { 'sd/files': 1.2 }, clear: 1 });
+    await go('sd');
+    await W(400);
+    await s.ev(`(qa('#cal button:not(:disabled)').at(-1).click(),1)`);
+    await W(200);
+    await go('cam');
+    await W(500);
+    ok(
+      'Live explains the wait',
+      await s.ev(`!$('live').naturalWidth||!vis($('live'))?$('v-cam').innerText.trim().length>25:false`),
+    );
+    await s.shot('waiting');
+    await W(2400);
+    await conf('SD listing never overlaps live');
+    ok('live returns after SD listing', (await s.ctl()).live == 1);
+    await s.ctl({ slow: { 'sd/download': 1 }, clear: 1 });
+    await go('sd');
+    await W(400);
+    await s.ev(`(qa('#cal button:not(:disabled)').at(-1).click(),1)`);
+    await s.until(`qa('#dayclips button').length>2`);
+    await s.ev(`(qa('#dayclips button').slice(0,2).forEach(b=>b.click()),1)`);
+    await W(150);
+    await go('cam');
+    await W(4200);
+    await conf('SD downloads never overlap');
+    ok('live returns after download', (await s.ctl()).live == 1);
+    await s.ctl({ slow: {}, clear: 1 });
+    await s.ev(`$('record').click()`);
+    await W(400);
+    const p = await s.box('#pad [data-dir="1"]');
+    await s.mouse('mousePressed', p);
+    await W(200);
+    await s.mouse('mouseReleased', p);
+    ok('no movement while recording', !(await s.ctl()).log.some((x) => x.p.endsWith('/ptz')));
+    await go('sd');
+    await W(200);
+    await s.ev(`(qa('#cal button:not(:disabled)').at(-1)?.click(),1)`);
+    await W(3500);
+    await conf('SD work waits for the clip');
+    await go('cam');
+    await W(1500);
+    ok(
+      'no blank frame on return',
+      (await s.ctl()).live == 1 || (await s.ev(`$('v-cam').innerText.length>60`)),
+    );
+  },
+  async safety(s, ok) {
+    await s.open();
+    await s.ev(`q('[data-v=v-rpi]').click()`);
+    await W(600);
+    await s.ctl({ fail: { 'day=': 503 }, clear: 1 });
+    await s.ev(
+      `($('day-filter').selectedIndex=2,$('day-filter').dispatchEvent(new Event('change',{bubbles:true})),1)`,
+    );
+    await W(700);
+    const n = await s.ev(`qa('.shot').length`),
+      days = await s.ev(`new Set(qa('.shot').map(e=>e.dataset.name.match(/\\d{8}/)[0])).size`);
+    ok(`failed day change leaves no other days on screen (${n} tiles)`, n == 0 || days == 1);
+    await s.ev(`($('selall').click(),$('del').click(),1)`);
+    await W(700);
+    ok(
+      'nothing deleted from other days',
+      new Set((await s.ctl()).log.filter((x) => x.m == 'DELETE').map((x) => x.p.match(/\d{8}/)[0])).size <= 1,
+    );
+    await s.ctl({ reset: 1 });
+    await s.open();
+    await s.ev(`q('[data-v=v-rpi]').click()`);
+    await W(600);
+    await s.ev(`(q('.shot input').click(),1)`);
+    await s.ctl({ slow: { DELETE: 0 } });
+    await s.ev(
+      `(window.__f=fetch,window.fetch=(u,o)=>{const r=__f(u,o);if(o&&o.method=='DELETE')window.__gone=1;return window.__gone&&/shots(\\?|$)/.test(u)?Promise.reject(Error('down')):r},$('del').click(),1)`,
+    );
+    await W(900);
+    ok(
+      'deleted item leaves the screen even if refresh fails',
+      await s.ev(`qa('.shot').length==12&&!vis($('selbar'))`),
+    );
+    const mine = { snap_retention_days: 0, telegram_enabled: true, facewatch_enabled: false };
+    await s.ctl({ reset: 1, set: mine, fail: { '/settings': 503 } });
+    await s.open();
+    await s.ev(`q('[data-v=v-cam]').click()`);
+    await s.click('#cfg-toggle');
+    await W(500);
+    await s.ctl({ fail: {} });
+    await s.ev(`($('cfg-save').click(),1)`);
+    await W(500);
+    const t = (await s.ctl()).settings;
+    ok(
+      'failed read cannot overwrite settings',
+      t.snap_retention_days === 0 && t.telegram_enabled === true && t.facewatch_enabled === false,
+    );
+    ok(
+      'panel offers a retry',
+      await s.ev(`!!qa('#settings button').find(b=>vis(b)&&/try again|retry/i.test(b.textContent))`),
+    );
+    await s.shot('settings-error');
+    await s.ev(`(qa('#settings button').find(b=>vis(b)&&/try again|retry/i.test(b.textContent))?.click(),1)`);
+    ok(
+      'retry loads the real values',
+      await s.until(`$('cfg-retention').value==='0'&&$('cfg-tg').checked&&!$('cfg-save').disabled`),
+    );
+    await s.ev(`$('settings').hidden||$('cfg-toggle').click()`);
+    await s.ctl({ clear: 1, slow: {} });
+    await s.ev(`(Element.prototype.setPointerCapture=()=>{throw Error('no')},1)`);
+    await W(300);
+    const p = await s.box('#pad [data-dir="1"]');
+    await s.mouse('mousePressed', p);
+    await W(100);
+    await s.mouse('mouseMoved', [300, 200]);
+    await s.mouse('mouseReleased', [300, 200]);
+    await W(500);
+    const a = (await s.ctl()).log.filter((x) => x.p.endsWith('/ptz')).length;
+    await W(900);
+    const b = (await s.ctl()).log.filter((x) => x.p.endsWith('/ptz')).length;
+    ok(`stops without pointer capture (${a},${b})`, a == b && a >= 1);
+    await s.ctl({ clear: 1 });
+    await s.click('#pad [data-dir="1"]');
+    await s.click('#pad [data-dir="2"]');
+    await W(1200);
+    const l = (await s.ctl()).log.filter((x) => x.p.endsWith('/ptz'));
+    ok('quick opposite taps do not overlap', l.length == 2 && l[1].t - l[0].t >= 195);
+    await s.ctl({ clear: 1 });
+    await s.ev(`(q('#pad [data-dir="3"]').click(),1)`);
+    await W(700);
+    ok('screen reader click moves once', (await s.ctl()).log.filter((x) => x.p.endsWith('/ptz')).length == 1);
+    await s.ctl({ clear: 1 });
+    await s.click('#pad [data-dir="3"]');
+    await W(900);
+    ok('mouse click moves once', (await s.ctl()).log.filter((x) => x.p.endsWith('/ptz')).length == 1);
+  },
+  async sdsaved(s, ok) {
+    await s.open();
+    const day = () => s.ev(`(qa('#cal button:not(:disabled)').at(-1).click(),1)`);
+    await s.ev(`q('[data-v=v-sd]').click()`);
+    await W(500);
+    await day();
+    await s.until(`qa('#dayclips button').length>2`);
+    const n = await s.ev(`qa('#dayclips button').length`);
+    ok(
+      'save buttons have different names',
+      await s.ev(
+        `new Set(qa('#dayclips button').map(b=>b.getAttribute('aria-label')||b.textContent)).size==qa('#dayclips button').length`,
+      ),
+    );
+    await s.ev(`(q('#dayclips button').click(),1)`);
+    await s.until(`/saved to pi/i.test($('dayclips').innerText)`);
+    const f = (await s.ctl()).shots.find((x) => x.includes('-sd-') && x.endsWith('.mp4'));
+    await s.ev(`q('[data-v=v-rpi]').click()`);
+    await s.until(`!!q('.shot[data-name="${f}"]')`, 12000);
+    await s.ev(`(q('.shot[data-name="${f}"] input').click(),$('del').click(),1)`);
+    await W(900);
+    await s.ev(`q('[data-v=v-sd]').click()`);
+    await W(400);
+    await day();
+    await W(900);
+    ok('deleted copy can be saved again', (await s.ev(`qa('#dayclips button').length`)) == n);
+    await s.ctl({ add: f.replace('.mp4', '-part.avi') });
+    await s.ev(`q('[data-v=v-rpi]').click()`);
+    await W(11000);
+    await s.ev(`q('[data-v=v-sd]').click()`);
+    await W(300);
+    await day();
+    await W(900);
+    ok('partial file is not called saved', (await s.ev(`qa('#dayclips button').length`)) == n);
+  },
+  async many(s, ok) {
+    const shots = {};
+    for (let i = 0; i < 360; i++)
+      shots[
+        `ap-camera-20261201-${String(100000 + ((i * 60) % 5000) + i * 100).slice(0, 6)}-${i + 1}-auto.mp4`
+      ] = 'p1';
+    await s.ctl({ shots });
+    await s.open();
+    await s.ev(`q('[data-v=v-rpi]').click()`);
+    await W(500);
+    const c = await s.ev(`qa('.shot').length`);
+    for (let i = 0; i <= 12; i++) {
+      await s.ev(
+        `(e=>{e.scrollTop=e.scrollHeight*${i / 12};return 1})(qa('main,main *,html').filter(e=>e.scrollHeight>e.clientHeight+200&&/auto|scroll/.test(getComputedStyle(e).overflowY)).at(-1)||document.scrollingElement)`,
+      );
+      await W(200);
+    }
+    await W(600);
+    const v = await s.ev(`qa('.shot video').filter(v=>v.getAttribute('src')).length`);
+    ok(`clip previews stay bounded: ${v} of ${c}`, c > 300 && v > 0 && v <= 80);
+  },
+  async phonesafe(s, ok) {
+    await s.ctl({ fail: { '/settings': 503 } });
+    await s.open();
+    await s.ev(`$('cfg-toggle').click()`);
+    await W(700);
+    ok(
+      'settings error visible inside the panel',
+      await s.ev(`/could not|failed|try again/i.test($('settings').innerText)`),
+    );
+    await s.shot('phone-settings-error');
+    await s.ctl({ fail: {} });
+    let out = 0;
+    for (let i = 0; i < 30; i++) {
+      await s.cmd('Input.dispatchKeyEvent', {
+        type: 'keyDown',
+        key: 'Tab',
+        code: 'Tab',
+        windowsVirtualKeyCode: 9,
+        modifiers: i < 8 ? 8 : 0,
+      });
+      await s.cmd('Input.dispatchKeyEvent', {
+        type: 'keyUp',
+        key: 'Tab',
+        code: 'Tab',
+        windowsVirtualKeyCode: 9,
+      });
+      if (
+        await s.ev(`document.activeElement!=document.body&&!$('settings').contains(document.activeElement)`)
+      )
+        out++;
+    }
+    ok('focus stays in the panel', !out);
+    await s.key('Escape');
+    await W(300);
+    ok(
+      'page usable after closing',
+      await s.ev(`!vis($('settings'))&&!q('main').closest('[inert]')&&!$('pad').closest('[inert]')`),
+    );
+  },
+  async status(s, ok) {
+    await s.open();
+    await s.until(`$('live').naturalWidth>0`);
+    ok('Live while live shows', await s.ev(`/live/i.test($('dot').textContent)`));
+    await s.ev(`q('[data-v=v-rpi]').click()`);
+    await W(10800);
+    ok('not "Live" on Recordings', await s.ev(`!/^live$/i.test($('dot').textContent.trim())`));
+    await s.ctl({ slow: {} });
+  },
+  async phone(s, ok) {
+    await s.open();
+    await s.until(`$('live').naturalWidth>0`);
+    await W(300);
+    await s.shot('phone-live');
+    const wide = async (v) =>
+      ok(
+        'no sideways scroll: ' + v,
+        await s.ev(
+          `document.scrollingElement.scrollWidth<=390&&qa('button,select,input').filter(vis).every(e=>e.closest('#tools')||(r=>r.left>=-1&&r.right<=391)(e.getBoundingClientRect()))`,
+        ),
+      );
+    await wide('live');
+    const small = `qa('button,select').filter(vis).filter(e=>{const r=e.getBoundingClientRect();return r.height<43.5||r.width<40}).map(e=>e.id||e.className||e.textContent)`;
+    let x = await s.ev(small);
+    ok('touch targets on Live ' + x, !x.length);
+    await s.ev(`$('cfg-toggle').click()`);
+    await W(500);
+    await s.shot('phone-settings');
+    await wide('settings');
+    ok(
+      'settings fill the screen, focus inside',
+      await s.ev(
+        `$('settings').getBoundingClientRect().width>=389&&$('settings').contains(document.activeElement)`,
+      ),
+    );
+    ok(
+      '16px inputs',
+      await s.ev(
+        `qa('#settings input[type=number],#settings select').every(e=>parseFloat(getComputedStyle(e).fontSize)>=16)`,
+      ),
+    );
+    await s.key('Escape');
+    await s.ev(`q('[data-v=v-rpi]').click()`);
+    await W(900);
+    await s.ev(`(qa('.shot input')[1].click(),1)`);
+    await W(200);
+    await s.shot('phone-recordings');
+    await wide('recordings');
+    ok(
+      'sort and day share a row',
+      await s.ev(
+        `Math.abs($('sort').getBoundingClientRect().top-$('day-filter').getBoundingClientRect().top)<3`,
+      ),
+    );
+    await s.ev(`q('[data-v=v-sd]').click()`);
+    await W(400);
+    await s.shot('phone-sd');
+    await wide('SD');
+  },
+};
+const names = Object.keys(G).filter((k) => !only || only.split(',').includes(k));
+let q = [...names];
+await Promise.all(
+  [0, 1, 2, 3].map(async () => {
+    for (let j; (j = q.shift());) {
+      const n = j,
+        out = [],
+        ph = n.startsWith('phone');
+      let s;
+      try {
+        s = await session(ph ? 390 : 1280, ph ? 844 : 800, ph);
+        await G[n](s, (m, v) => {
+          v ? good++ : bad++;
+          out.push((v ? '  ok   ' : '  FAIL ') + m);
+        });
+        for (const [m, l] of [
+          ['no script errors', s.errs],
+          ['no outside requests', s.ext],
+        ]) {
+          l.length ? bad++ : good++;
+          out.push((l.length ? '  FAIL ' : '  ok   ') + m + ' ' + l.slice(0, 3).join(' | '));
+        }
+      } catch (e) {
+        bad++;
+        out.push('  FAIL crashed: ' + e.message);
+      } finally {
+        s?.kill();
+      }
+      console.log(n + '\n' + out.join('\n'));
+    }
+  }),
+);
+console.log(`\n${good} ok, ${bad} failed`);
+await W(1500);
+process.exit(bad ? 1 : 0);
