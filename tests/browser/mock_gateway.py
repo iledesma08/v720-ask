@@ -1,6 +1,6 @@
 """Mock gateway: same API as ap_gateway.py, single viewer enforced, no camera."""
 
-import json, os, re, select, sys, threading, time
+import json, math, os, re, select, struct, sys, threading, time
 from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
@@ -23,6 +23,7 @@ def reset():
         fail={},
         slow={},
         saved=0,
+        audio_tone=0,
         settings={
             "facewatch_enabled": True,
             "facewatch_interval_sec": 20.0,
@@ -173,7 +174,7 @@ class Q(BaseHTTPRequestHandler):
                 S["settings"].update(d["set"])
             if "drop" in d:
                 S["shots"].pop(d["drop"], None)
-            for k in ("fail", "slow", "dates", "shots"):
+            for k in ("fail", "slow", "dates", "shots", "audio_tone"):
                 if k in d:
                     S[k] = d[k]
             if "add" in d:
@@ -261,8 +262,11 @@ class Q(BaseHTTPRequestHandler):
         if r == "/dev/ap-camera/audio-live":
             if not S["live"]:
                 return self.out(409, {"error": "no-live"})
-            import struct
 
+            tone = S.get("audio_tone") or 0
+            sample_idx = 0
+            pending = bytearray()
+            next_tick = time.monotonic()
             try:
                 self.send_response(200)
                 self.send_header("Content-Type", "audio/wav")
@@ -276,9 +280,26 @@ class Q(BaseHTTPRequestHandler):
                     + struct.pack("<I", 0x7FFFFFFF)
                 )
                 while S["live"] and not self.gone():
-                    self.wfile.write(bytes(1601))
+                    if tone:
+                        while len(pending) < 1601:
+                            val = int(
+                                round(
+                                    30000
+                                    * math.sin(2.0 * math.pi * tone * sample_idx / 8000.0)
+                                )
+                            )
+                            pending.extend(struct.pack("<h", val))
+                            sample_idx += 1
+                        chunk = bytes(pending[:1601])
+                        del pending[:1601]
+                    else:
+                        chunk = bytes(1601)
+                    self.wfile.write(chunk)
                     self.wfile.flush()
-                    time.sleep(0.1)
+                    next_tick += 0.1
+                    delay = next_tick - time.monotonic()
+                    if delay > 0:
+                        time.sleep(delay)
             except OSError:
                 pass
             log.append(

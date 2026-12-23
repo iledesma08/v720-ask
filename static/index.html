@@ -539,7 +539,7 @@ var cam = {
 
   releaseLive: function (clearFailure) {
     this.streamMisses = 0;
-    stopAudio();
+    liveAudio.stop();
     if (this.retryTimer) { clearTimeout(this.retryTimer); this.retryTimer = null; }
     liveEl.removeAttribute('src');
     if (this.liveState === 'streaming' || this.liveState === 'connecting') {
@@ -572,7 +572,7 @@ var cam = {
     }
     var self = this;
     this.hiddenTimer = setTimeout(function () {
-      if (!audioOn) { self.parked = true; self.releaseLive(false); self.syncAll(); }
+      if (!liveAudio.isOn()) { self.parked = true; self.releaseLive(false); self.syncAll(); }
       else { self.watchHidden(); }
     }, HIDDEN_RELEASE_MS);
   },
@@ -710,7 +710,7 @@ liveEl.addEventListener('error', function () {
       cam.startLive(false);
     }, 1500);
   } else {
-    stopAudio();
+    liveAudio.stop();
     liveEl.removeAttribute('src');
     cam.liveState = 'failed';
     cam.syncAll();
@@ -727,131 +727,286 @@ function reloadLiveAction() {
 $('reload-live').onclick = reloadLiveAction;
 $('live-retry-btn').onclick = reloadLiveAction;
 
-/* Live audio shares the active live session; decode 8 kHz s16le mono with WebAudio.
-   Each start bumps audioSession so stale chunks/errors never touch a new session,
-   and stopAudio() stops scheduled nodes before suspending the context. */
-var audioOn = false;
-var audioSession = 0;
-var audioCtx = null;
-var audioAbort = null;
-var audioSources = [];
-var audioNext = 0;
-var audioCarry = null;
-var audioHeaderLeft = 0;
+/* Single owner for live audio playback (8 kHz s16le mono over WebAudio).
+   Uses a 220 ms prime-once jitter cushion with a 500 ms hard lag cap, <= 60 ms
+   scheduling units, and a continuous 24-tap Blackman-windowed polyphase sinc
+   resampler on the browser's default hardware-rate AudioContext. Each start
+   bumps session so stale chunks/errors never touch a new session, and stop()
+   synchronously stops and disconnects queued sources before suspending. */
+var liveAudio = {
+  SOURCE_RATE: 8000,
+  CUSHION_SEC: 0.22,
+  MIN_LEAD_SEC: 0.005, /* treat <=5 ms remaining lead (~2 render quanta) as run-out to avoid late-start micro-overlap */
+  MAX_LEAD_SEC: 0.50,
+  UNIT_SEC: 0.06,
+  RS_HALF: 12,
+  RS_PHASES: 256,
+  RS_CUTOFF: 0.95,
 
-function setAudioUI(on) {
-  audioBtn.setAttribute('aria-pressed', on ? 'true' : 'false');
-  var label = on ? 'Turn sound off' : 'Turn sound on';
-  audioBtn.setAttribute('aria-label', label);
-  audioBtn.title = label;
-  audioBtn.querySelector('use').setAttribute('href', on ? '#ic-vol' : '#ic-mute');
-}
-function stopAudio() {
-  var sess = ++audioSession;
-  audioOn = false;
-  if (audioAbort) { try { audioAbort.abort(); } catch (e) {} audioAbort = null; }
-  audioSources.splice(0).forEach(function (src) {
-    try { src.stop(0); } catch (e) {}
-    try { src.disconnect(); } catch (e) {}
-  });
-  audioNext = 0;
-  audioCarry = null;
-  audioHeaderLeft = 0;
-  setAudioUI(false);
-  if (audioCtx && audioCtx.suspend) {
-    setTimeout(function () {
-      if (!audioOn && sess === audioSession && audioCtx && audioCtx.state === 'running') {
-        try { audioCtx.suspend(); } catch (e) {}
+  on: false,
+  session: 0,
+  ctx: null,
+  abort: null,
+  sources: [],
+  nextTime: 0,
+  carryByte: null,
+  headerLeft: 0,
+  rsHist: null,
+  rsPos: 12,
+  rsTable: null,
+  rsTableRate: 0,
+
+  isOn: function () { return this.on; },
+
+  toggle: function () {
+    if (cam.ops.length > 0) { return; }
+    clearError();
+    if (this.on) { this.stop(); } else { this.start(); }
+  },
+
+  start: function () {
+    if (this.on) { return; }
+    var AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) { showError('WebAudio is not supported in this browser.'); return; }
+    if (!this.ctx) {
+      try { this.ctx = new AC(); } catch (e) { showError('Audio error: ' + errMsg(e)); return; }
+    }
+    if (this.ctx.resume) {
+      try { var rp = this.ctx.resume(); if (rp && rp.catch) { rp.catch(function () {}); } } catch (e) {}
+    }
+    var self = this;
+    var sess = ++this.session;
+    this.abort = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    this.nextTime = 0;
+    this.carryByte = null;
+    this.headerLeft = 44;
+    this._resetResampler();
+    this.on = true;
+    this._syncUI();
+    fetch('dev/' + UID + '/audio-live?nocache=' + Date.now(), {
+      cache: 'no-store', signal: this.abort ? this.abort.signal : undefined
+    }).then(function (resp) {
+      if (sess !== self.session || !self.on) { return; }
+      if (!resp.ok || !resp.body || !resp.body.getReader) { self._fail(sess, 'HTTP ' + resp.status); return; }
+      self._pump(sess, resp.body.getReader());
+    }, function (e) {
+      if (sess !== self.session || !self.on || (e && e.name === 'AbortError')) { return; }
+      self._fail(sess, errMsg(e));
+    });
+  },
+
+  stop: function () {
+    var self = this;
+    var sess = ++this.session;
+    this.on = false;
+    if (this.abort) { try { this.abort.abort(); } catch (e) {} this.abort = null; }
+    this._clearSources();
+    this.nextTime = 0;
+    this.carryByte = null;
+    this.headerLeft = 0;
+    this._resetResampler();
+    this._syncUI();
+    if (this.ctx && this.ctx.suspend) {
+      setTimeout(function () {
+        if (!self.on && sess === self.session && self.ctx && self.ctx.state === 'running') {
+          try { self.ctx.suspend(); } catch (e) {}
+        }
+      }, 25);
+    }
+  },
+
+  _syncUI: function () {
+    audioBtn.setAttribute('aria-pressed', this.on ? 'true' : 'false');
+    var label = this.on ? 'Turn sound off' : 'Turn sound on';
+    audioBtn.setAttribute('aria-label', label);
+    audioBtn.title = label;
+    audioBtn.querySelector('use').setAttribute('href', this.on ? '#ic-vol' : '#ic-mute');
+  },
+
+  _clearSources: function () {
+    this.sources.splice(0).forEach(function (src) {
+      try { src.stop(0); } catch (e) {}
+      try { src.disconnect(); } catch (e) {}
+    });
+  },
+
+  _fail: function (sess, detail) {
+    if (sess !== this.session) { return; }
+    showError('Audio needs an active live feed. Press Reload live, then turn sound on.' + (detail ? ' (' + detail + ')' : ''));
+    this.stop();
+  },
+
+  _ensureTable: function (rate) {
+    if (rate === this.SOURCE_RATE) { return null; }
+    if (this.rsTable && this.rsTableRate === rate) { return this.rsTable; }
+    var M = this.RS_HALF, P = this.RS_PHASES, cut = this.RS_CUTOFF, taps = M * 2;
+    var tbl = new Float32Array((P + 1) * taps);
+    var p, j, frac, x, u, w, s, sum, row;
+    for (p = 0; p <= P; p++) {
+      frac = p / P;
+      row = p * taps;
+      sum = 0;
+      for (j = 0; j < taps; j++) {
+        x = (j - M + 1) - frac;
+        u = x / M;
+        w = Math.abs(u) >= 1 ? 0 : 0.42 + 0.5 * Math.cos(Math.PI * u) + 0.08 * Math.cos(2 * Math.PI * u);
+        s = Math.abs(x) < 1e-9 ? cut : Math.sin(Math.PI * cut * x) / (Math.PI * x);
+        tbl[row + j] = w * s;
+        sum += tbl[row + j];
       }
-    }, 25);
+      if (sum) {
+        for (j = 0; j < taps; j++) { tbl[row + j] /= sum; }
+      }
+    }
+    this.rsTable = tbl;
+    this.rsTableRate = rate;
+    return tbl;
+  },
+
+  _resetResampler: function (seed) {
+    this.rsHist = seed || new Float32Array(this.RS_HALF);
+    this.rsPos = this.RS_HALF;
+  },
+
+  _resample: function (samples, rate) {
+    if (rate === this.SOURCE_RATE) { return samples; }
+    var M = this.RS_HALF, P = this.RS_PHASES, taps = M * 2;
+    var hist = this.rsHist || new Float32Array(M);
+    var buf = new Float32Array(hist.length + samples.length);
+    buf.set(hist, 0);
+    buf.set(samples, hist.length);
+    var maxPos = buf.length - M - 1;
+    var pos = this.rsPos;
+    if (pos > maxPos) {
+      this.rsHist = buf;
+      return null;
+    }
+    var tbl = this._ensureTable(rate);
+    var step = this.SOURCE_RATE / rate;
+    var nOut = Math.floor((maxPos - pos) / step) + 1;
+    var out = new Float32Array(nOut);
+    var i, i0, p, row, base, acc, j;
+    for (i = 0; i < nOut; i++) {
+      i0 = Math.floor(pos);
+      p = Math.round((pos - i0) * P);
+      row = p * taps;
+      base = i0 - M + 1;
+      acc = 0;
+      for (j = 0; j < taps; j++) { acc += buf[base + j] * tbl[row + j]; }
+      out[i] = acc;
+      pos += step;
+    }
+    var drop = Math.max(0, Math.floor(pos) - M + 1);
+    this.rsHist = drop > 0 ? buf.slice(drop) : buf;
+    this.rsPos = pos - drop;
+    return out;
+  },
+
+  _scheduleSlice: function (slice, rate) {
+    var self = this;
+    var maxUnit = Math.max(1, Math.round(rate * this.UNIT_SEC));
+    var off = 0;
+    while (off < slice.length) {
+      var end = Math.min(slice.length, off + maxUnit);
+      var unit = slice.subarray(off, end);
+      off = end;
+      var now = this.ctx.currentTime;
+      var dur = unit.length / rate;
+      var t = (this.nextTime === 0 || this.nextTime <= now + this.MIN_LEAD_SEC) ? (now + this.CUSHION_SEC) : this.nextTime;
+      if (t + dur > now + this.MAX_LEAD_SEC) {
+        this._clearSources();
+        t = now + this.CUSHION_SEC;
+      }
+      var ab = this.ctx.createBuffer(1, unit.length, rate);
+      ab.getChannelData(0).set(unit);
+      var src = this.ctx.createBufferSource();
+      src.buffer = ab;
+      src.connect(this.ctx.destination);
+      this.sources.push(src);
+      (function (node) {
+        node.addEventListener('ended', function () {
+          var idx = self.sources.indexOf(node);
+          if (idx !== -1) { self.sources.splice(idx, 1); }
+        });
+      })(src);
+      try {
+        src.start(t);
+      } catch (e) {
+        var idx = this.sources.indexOf(src);
+        if (idx !== -1) { this.sources.splice(idx, 1); }
+        try { src.disconnect(); } catch (de) {}
+        return;
+      }
+      this.nextTime = t + dur;
+    }
+  },
+
+  _push: function (u8) {
+    var buf = u8;
+    if (this.headerLeft > 0) {
+      if (buf.length <= this.headerLeft) { this.headerLeft -= buf.length; return; }
+      buf = buf.subarray(this.headerLeft);
+      this.headerLeft = 0;
+    }
+    var bytes;
+    if (this.carryByte !== null) {
+      bytes = new Uint8Array(buf.length + 1);
+      bytes[0] = this.carryByte;
+      bytes.set(buf, 1);
+      this.carryByte = null;
+    } else {
+      bytes = buf;
+    }
+    if (bytes.length % 2 === 1) {
+      this.carryByte = bytes[bytes.length - 1];
+      bytes = bytes.subarray(0, bytes.length - 1);
+    }
+    if (!bytes.length) { return; }
+    var n8k = bytes.length / 2;
+    var samples = new Float32Array(n8k);
+    var i, v;
+    for (i = 0; i < n8k; i++) {
+      v = bytes[i * 2] | (bytes[i * 2 + 1] << 8);
+      samples[i] = (v >= 32768 ? v - 65536 : v) / 32768;
+    }
+    var now = this.ctx.currentTime;
+    var lead = (this.nextTime > now + this.MIN_LEAD_SEC) ? (this.nextTime - now) : this.CUSHION_SEC;
+    var keep = Math.round(0.24 * this.SOURCE_RATE);
+    if (lead + n8k / this.SOURCE_RATE > this.MAX_LEAD_SEC && n8k > keep) {
+      var start = n8k - keep;
+      var seed = new Float32Array(this.RS_HALF);
+      var seedStart = Math.max(0, start - this.RS_HALF);
+      var seedLen = start - seedStart;
+      if (seedLen > 0) {
+        seed.set(samples.subarray(seedStart, start), this.RS_HALF - seedLen);
+      }
+      this._resetResampler(seed);
+      this._clearSources();
+      this.nextTime = 0;
+      samples = samples.subarray(start);
+    }
+    var rate = this.ctx.sampleRate;
+    var out = this._resample(samples, rate);
+    if (out && out.length > 0) {
+      this._scheduleSlice(out, rate);
+    }
+  },
+
+  _pump: function (sess, reader) {
+    var self = this;
+    reader.read().then(function (r) {
+      if (sess !== self.session || !self.on) { return; }
+      if (r.done) { self._fail(sess, 'stream ended'); return; }
+      try { self._push(r.value); } catch (e) { self._fail(sess, errMsg(e)); return; }
+      self._pump(sess, reader);
+    }, function (e) {
+      if (sess !== self.session || !self.on || (e && e.name === 'AbortError')) { return; }
+      self._fail(sess, errMsg(e));
+    });
   }
-}
-function audioFail(sess, detail) {
-  if (sess !== audioSession) { return; }
-  showError('Audio needs an active live feed. Press Reload live, then turn sound on.' + (detail ? ' (' + detail + ')' : ''));
-  stopAudio();
-}
-function audioPushBytes(u8) {
-  var buf = u8;
-  if (audioHeaderLeft > 0) {
-    if (buf.length <= audioHeaderLeft) { audioHeaderLeft -= buf.length; return; }
-    buf = buf.subarray(audioHeaderLeft);
-    audioHeaderLeft = 0;
-  }
-  var bytes;
-  if (audioCarry !== null) {
-    bytes = new Uint8Array(buf.length + 1);
-    bytes[0] = audioCarry;
-    bytes.set(buf, 1);
-    audioCarry = null;
-  } else {
-    bytes = buf;
-  }
-  if (bytes.length % 2 === 1) {
-    audioCarry = bytes[bytes.length - 1];
-    bytes = bytes.subarray(0, bytes.length - 1);
-  }
-  if (!bytes.length) { return; }
-  var n8k = bytes.length / 2, rate = audioCtx.sampleRate, n = Math.floor(n8k * rate / 8000);
-  if (!n) { return; }
-  var out = new Float32Array(n), i, p, i0, f, a, b, v;
-  for (i = 0; i < n; i++) {
-    p = i * 8000 / rate; i0 = Math.floor(p); f = p - i0;
-    v = bytes[i0 * 2] | (bytes[i0 * 2 + 1] << 8);
-    a = (v >= 32768 ? v - 65536 : v) / 32768;
-    if (i0 + 1 < n8k) { v = bytes[(i0 + 1) * 2] | (bytes[(i0 + 1) * 2 + 1] << 8); b = (v >= 32768 ? v - 65536 : v) / 32768; }
-    else { b = a; }
-    out[i] = a + (b - a) * f;
-  }
-  var ab = audioCtx.createBuffer(1, n, rate);
-  ab.getChannelData(0).set(out);
-  var src = audioCtx.createBufferSource();
-  src.buffer = ab;
-  src.connect(audioCtx.destination);
-  audioSources.push(src);
-  src.addEventListener('ended', function () {
-    var idx = audioSources.indexOf(src);
-    if (idx !== -1) { audioSources.splice(idx, 1); }
-  });
-  var t = Math.max(audioNext, audioCtx.currentTime + 0.05);
-  if (t > audioCtx.currentTime + 1.0) { t = audioCtx.currentTime + 0.05; }
-  try { src.start(t); } catch (e) { return; }
-  audioNext = t + n / rate;
-}
-function audioPump(sess, reader) {
-  reader.read().then(function (r) {
-    if (sess !== audioSession || !audioOn) { return; }
-    if (r.done) { audioFail(sess, 'stream ended'); return; }
-    try { audioPushBytes(r.value); } catch (e) { audioFail(sess, errMsg(e)); return; }
-    audioPump(sess, reader);
-  }, function (e) {
-    if (sess !== audioSession || !audioOn || (e && e.name === 'AbortError')) { return; }
-    audioFail(sess, errMsg(e));
-  });
-}
-audioBtn.onclick = function () {
-  if (cam.ops.length > 0) { return; }
-  clearError();
-  if (audioOn) { stopAudio(); return; }
-  var AC = window.AudioContext || window.webkitAudioContext;
-  if (!AC) { showError('WebAudio is not supported in this browser.'); return; }
-  if (!audioCtx) { try { audioCtx = new AC(); } catch (e) { showError('Audio error: ' + errMsg(e)); return; } }
-  if (audioCtx.resume) { try { var rp = audioCtx.resume(); if (rp && rp.catch) { rp.catch(function () {}); } } catch (e) {} }
-  var sess = ++audioSession;
-  audioAbort = typeof AbortController !== 'undefined' ? new AbortController() : null;
-  audioNext = 0; audioCarry = null; audioHeaderLeft = 44; audioOn = true;
-  setAudioUI(true);
-  fetch('dev/' + UID + '/audio-live?nocache=' + Date.now(), {
-    cache: 'no-store', signal: audioAbort ? audioAbort.signal : undefined
-  }).then(function (resp) {
-    if (sess !== audioSession || !audioOn) { return; }
-    if (!resp.ok || !resp.body || !resp.body.getReader) { audioFail(sess, 'HTTP ' + resp.status); return; }
-    audioPump(sess, resp.body.getReader());
-  }, function (e) {
-    if (sess !== audioSession || !audioOn || (e && e.name === 'AbortError')) { return; }
-    audioFail(sess, errMsg(e));
-  });
 };
+function stopAudio() { liveAudio.stop(); }
+audioBtn.onclick = function () { liveAudio.toggle(); };
 
 /* Tabs */
 function switchTab(v) {

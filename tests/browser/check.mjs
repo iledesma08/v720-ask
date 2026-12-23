@@ -947,6 +947,511 @@ const G = {
     await s.shot('phone-sd');
     await wide('SD');
   },
+  async sound(s, ok) {
+    await s.open();
+    await s.until(`$('live').naturalWidth>0`);
+    ok(
+      'sound is off by default',
+      await s.ev(
+        `$('audio-toggle').getAttribute('aria-pressed')==='false' && typeof liveAudio==='object' && !liveAudio.isOn()`,
+      ),
+    );
+
+    // Install a recording AudioContext wrapper (real-time clock) for end-to-end HTTP tone test.
+    await s.ctl({ audio_tone: 3000, clear: 1 });
+    await s.ev(`(() => {
+      const t0 = performance.now();
+      window.__rec = { sources: [], resumes: 0, suspends: 0, ctx: null };
+      class RecordingAudioContext {
+        constructor() {
+          this.sampleRate = 48000;
+          this.state = 'suspended';
+          this.destination = { kind: 'dest' };
+          window.__rec.ctx = this;
+        }
+        get currentTime() { return (performance.now() - t0) / 1000; }
+        resume() { this.state = 'running'; window.__rec.resumes++; return Promise.resolve(); }
+        suspend() { this.state = 'suspended'; window.__rec.suspends++; return Promise.resolve(); }
+        createBuffer(ch, len, rate) {
+          const data = new Float32Array(len);
+          return {
+            numberOfChannels: ch,
+            length: len,
+            sampleRate: rate,
+            duration: len / rate,
+            getChannelData: () => data,
+          };
+        }
+        createBufferSource() {
+          const ctx = this;
+          const rec = {
+            start: null, end: null, rate: 0, data: null,
+            stopCalled: false, stopArg: null, stopAt: null, disconnected: false,
+            listeners: {},
+          };
+          return {
+            buffer: null,
+            connect() {},
+            disconnect() { rec.disconnected = true; },
+            addEventListener(ev, fn) { (rec.listeners[ev] = rec.listeners[ev] || []).push(fn); },
+            removeEventListener(ev, fn) {
+              const a = rec.listeners[ev]; if (!a) return;
+              const i = a.indexOf(fn); if (i !== -1) a.splice(i, 1);
+            },
+            start(t) {
+              rec.start = t;
+              rec.rate = this.buffer.sampleRate;
+              rec.data = new Float32Array(this.buffer.getChannelData(0));
+              rec.end = t + rec.data.length / rec.rate;
+              window.__rec.sources.push(rec);
+            },
+            stop(t) {
+              if (!rec.stopCalled) {
+                rec.stopCalled = true;
+                rec.stopArg = t;
+                rec.stopAt = ctx.currentTime;
+              }
+            },
+          };
+        }
+      }
+      window.AudioContext = RecordingAudioContext;
+      window.webkitAudioContext = RecordingAudioContext;
+      return 1;
+    })()`);
+
+    await s.click('#audio-toggle');
+    await s.until(
+      `window.__rec.sources.reduce((n, r) => n + (r.data ? r.data.length : 0), 0) >= 16000`,
+      5000,
+    );
+    let st = await s.ctl();
+    ok(
+      'HTTP tone starts with live kept',
+      st.live == 1 &&
+        st.log.some((x) => x.p.endsWith('/audio-live')) &&
+        (await s.ev(`liveAudio.isOn() === true && $('audio-toggle').getAttribute('aria-pressed') === 'true'`)),
+    );
+    const dupStart = await s.ev(`(() => {
+      const sessBefore = liveAudio.session;
+      const activeBefore = window.__rec.sources.filter(r => !r.stopCalled);
+      liveAudio.start();
+      return {
+        sameSession: liveAudio.session === sessBefore,
+        noneStopped: activeBefore.length > 0 && activeBefore.every(r => !r.stopCalled && !r.disconnected),
+      };
+    })()`);
+    ok(
+      'duplicate liveAudio.start() while on is a no-op',
+      dupStart.sameSession && dupStart.noneStopped,
+    );
+    const httpRes = await s.ev(`(() => {
+      const before = window.__rec.sources.filter(r => !r.stopCalled);
+      $('audio-toggle').click();
+      const stoppedAll = before.length > 0 && before.every(r => r.stopCalled && r.stopArg === 0 && r.disconnected);
+      const isOff = liveAudio.isOn() === false && $('audio-toggle').getAttribute('aria-pressed') === 'false';
+      const srcs = window.__rec.sources.filter(r => r.data && r.data.length > 0);
+      if (!srcs.length) return { stoppedAll, isOff, count: 0, snr: -99, len: 0 };
+      const rate = srcs[0].rate;
+      const total = srcs.reduce((n, r) => n + r.data.length, 0);
+      const buf = new Float32Array(total);
+      let pos = 0;
+      for (const r of srcs) { buf.set(r.data, pos); pos += r.data.length; }
+      const skip = Math.round(rate * 0.02);
+      const trimEnd = Math.min(total, total - Math.round(rate * 0.005));
+      const w = 2 * Math.PI * 3000 / rate;
+      let cc = 0, ss = 0, cs = 0, yc = 0, ys = 0;
+      for (let i = skip; i < trimEnd; i++) {
+        const c = Math.cos(w * i), s = Math.sin(w * i), y = buf[i];
+        cc += c * c; ss += s * s; cs += c * s; yc += y * c; ys += y * s;
+      }
+      const det = cc * ss - cs * cs;
+      const a = (ss * yc - cs * ys) / det;
+      const b = (cc * ys - cs * yc) / det;
+      let sp = 0, ep = 0;
+      for (let i = skip; i < trimEnd; i++) {
+        const fit = a * Math.cos(w * i) + b * Math.sin(w * i);
+        const e = buf[i] - fit;
+        sp += fit * fit; ep += e * e;
+      }
+      const snr = 10 * Math.log10(sp / Math.max(ep, 1e-18));
+      return { stoppedAll, isOff, count: srcs.length, snr: +snr.toFixed(2), len: total };
+    })()`);
+    ok(
+      `mute stops every queued source synchronously (count=${httpRes.count})`,
+      httpRes.stoppedAll && httpRes.isOff,
+    );
+    ok(
+      `HTTP 3 kHz tone SNR >= 35 dB (got ${httpRes.snr} dB, samples=${httpRes.len})`,
+      httpRes.len >= 12000 && httpRes.snr >= 35,
+    );
+    await s.ctl({ audio_tone: 0 });
+
+    // Synthetic weak-WiFi jitter replay, stall+burst catch-up, and continuous 48 kHz / 44.1 kHz resampling tests.
+    const sim = await s.ev(`(() => {
+      function makeFakeCtx(rate) {
+        const ctx = {
+          sampleRate: rate,
+          currentTime: 0,
+          state: 'running',
+          destination: { kind: 'dest' },
+          sources: [],
+          createBuffer(ch, len, r) {
+            const data = new Float32Array(len);
+            return {
+              numberOfChannels: ch, length: len, sampleRate: r, duration: len / r,
+              getChannelData: () => data,
+            };
+          },
+          createBufferSource() {
+            const rec = {
+              arrival: ctx.currentTime, start: null, end: null, rate: 0,
+              data: null, stopCalled: false, stopArg: null, stopAt: null, disconnected: false,
+            };
+            return {
+              buffer: null,
+              connect() {},
+              disconnect() { rec.disconnected = true; },
+              addEventListener() {},
+              removeEventListener() {},
+              start(t) {
+                rec.start = t;
+                rec.rate = this.buffer.sampleRate;
+                rec.data = new Float32Array(this.buffer.getChannelData(0));
+                rec.end = t + rec.data.length / rec.rate;
+                ctx.sources.push(rec);
+              },
+              stop(t) {
+                if (!rec.stopCalled) {
+                  rec.stopCalled = true;
+                  rec.stopArg = t;
+                  rec.stopAt = ctx.currentTime;
+                }
+              },
+            };
+          },
+          suspend() { ctx.state = 'suspended'; return Promise.resolve(); },
+          resume() { ctx.state = 'running'; return Promise.resolve(); },
+        };
+        return ctx;
+      }
+
+      function attachLiveAudio(rate) {
+        liveAudio.stop();
+        const ctx = makeFakeCtx(rate);
+        liveAudio.ctx = ctx;
+        liveAudio.on = true;
+        liveAudio.nextTime = 0;
+        liveAudio.headerLeft = 44;
+        liveAudio.carryByte = null;
+        if (typeof liveAudio._resetResampler === 'function') liveAudio._resetResampler();
+        return ctx;
+      }
+
+      function countOverlaps(sources) {
+        const events = [];
+        for (const r of sources) {
+          const effEnd = r.stopCalled ? Math.min(r.end, Math.max(r.start, r.stopAt)) : r.end;
+          if (effEnd <= r.start + 1e-6) continue;
+          events.push([r.start, 1]);
+          events.push([effEnd, -1]);
+        }
+        // Process ends before starts at the exact same timestamp (contiguous playback is not overlap).
+        events.sort((a, b) => (Math.abs(a[0] - b[0]) > 1e-7 ? a[0] - b[0] : a[1] - b[1]));
+        let cur = 0, maxCur = 0;
+        for (const e of events) { cur += e[1]; if (cur > maxCur) maxCur = cur; }
+        return maxCur > 1 ? maxCur - 1 : 0;
+      }
+
+      function wavHeader() {
+        const h = new Uint8Array(44);
+        const dv = new DataView(h.buffer);
+        h.set([82,73,70,70], 0); dv.setUint32(4, 0x7fffffff, true);
+        h.set([87,65,86,69,102,109,116,32], 8);
+        dv.setUint32(16, 16, true); dv.setUint16(20, 1, true); dv.setUint16(22, 1, true);
+        dv.setUint32(24, 8000, true); dv.setUint32(28, 16000, true);
+        dv.setUint16(32, 2, true); dv.setUint16(34, 16, true);
+        h.set([100,97,116,97], 36); dv.setUint32(40, 0x7fffffff, true);
+        return h;
+      }
+
+      function sinePcmBytes(nSamples, freq, amp, startIdx) {
+        const b = new Uint8Array(nSamples * 2);
+        const dv = new DataView(b.buffer);
+        for (let i = 0; i < nSamples; i++) {
+          const v = Math.round(amp * Math.sin(2 * Math.PI * freq * ((startIdx || 0) + i) / 8000));
+          dv.setInt16(i * 2, v, true);
+        }
+        return b;
+      }
+
+      function analyzeTone(ctx, freq, seams) {
+        const rate = ctx.sampleRate;
+        const total = ctx.sources.reduce((s, r) => s + r.data.length, 0);
+        const buf = new Float32Array(total);
+        let pos = 0;
+        for (const r of ctx.sources) { buf.set(r.data, pos); pos += r.data.length; }
+        const skip = Math.round(rate * 0.02);
+        const end = total - Math.round(rate * 0.01);
+        const w = 2 * Math.PI * freq / rate;
+        let cc = 0, ss = 0, cs = 0, yc = 0, ys = 0;
+        for (let i = skip; i < end; i++) {
+          const c = Math.cos(w * i), s = Math.sin(w * i), y = buf[i];
+          cc += c * c; ss += s * s; cs += c * s; yc += y * c; ys += y * s;
+        }
+        const det = cc * ss - cs * cs;
+        const a = (ss * yc - cs * ys) / det;
+        const b = (cc * ys - cs * yc) / det;
+        let sp = 0, ep = 0;
+        for (let i = skip; i < end; i++) {
+          const fit = a * Math.cos(w * i) + b * Math.sin(w * i);
+          const e = buf[i] - fit;
+          sp += fit * fit; ep += e * e;
+        }
+        const snr = 10 * Math.log10(sp / Math.max(ep, 1e-18));
+        let maxSeamErr = 0;
+        for (const idx of seams) {
+          if (idx < skip || idx >= end) continue;
+          const fit = a * Math.cos(w * idx) + b * Math.sin(w * idx);
+          const err = Math.abs(buf[idx] - fit);
+          if (err > maxSeamErr) maxSeamErr = err;
+        }
+        return { snr: +snr.toFixed(2), maxSeamErr: +maxSeamErr.toFixed(5), total };
+      }
+
+      // 1. Deterministic 47 s weak-WiFi arrival trace (744 x 60 ms packets + 12 hiccups + one 2.0 s stall).
+      // Escalating single-packet hiccups (0.09..0.19 s) plus one 2.0 s stall model the
+      // report §4 failure mode where the old 50 ms floor repeatedly inserts premature silence.
+      const hicIdx = [40, 85, 130, 175, 220, 265, 310, 440, 490, 540, 590, 640];
+      const STALL_PKT = 380, STALL_SEC = 2.0;
+      const arrivals = [];
+      let stallOffset = 0;
+      for (let i = 0; i < 744; i++) {
+        if (i === STALL_PKT) stallOffset += STALL_SEC;
+        let a = i * 0.060 + stallOffset;
+        const k = hicIdx.indexOf(i);
+        if (k !== -1) a += 0.09 + k * 0.009;
+        if (i > 0 && a < arrivals[i - 1]) a = arrivals[i - 1];
+        arrivals.push(+a.toFixed(6));
+      }
+
+      // Old 50 ms floor policy simulation on identical arrival trace.
+      let oldNext = 0, oldGaps = 0;
+      for (const a of arrivals) {
+        let s = Math.max(oldNext, a + 0.05);
+        if (s > a + 1.0) s = a + 0.05;
+        if (oldNext > 0 && s > oldNext + 1e-4) oldGaps++;
+        oldNext = s + 0.060;
+      }
+
+      // Replay through real liveAudio._push at 48 kHz.
+      const pkt = sinePcmBytes(480, 1000, 12000, 0);
+      function replayJitter(cushionSec) {
+        const savedCushion = liveAudio.CUSHION_SEC;
+        try {
+          liveAudio.CUSHION_SEC = cushionSec;
+          const jCtx = attachLiveAudio(48000);
+          jCtx.currentTime = 0;
+          liveAudio._push(wavHeader());
+          let leadSum = 0, leadCnt = 0, maxLead = 0;
+          let newGaps = 0, prematureGaps = 0, prevEnd = 0;
+          for (let i = 0; i < arrivals.length; i++) {
+            const a = arrivals[i];
+            jCtx.currentTime = a;
+            const beforeLen = jCtx.sources.length;
+            liveAudio._push(pkt);
+            for (let k = beforeLen; k < jCtx.sources.length; k++) {
+              const r = jCtx.sources[k];
+              if (prevEnd > 0 && r.start > prevEnd + 1e-4) {
+                newGaps++;
+                if (prevEnd > a + liveAudio.MIN_LEAD_SEC + 1e-6) prematureGaps++;
+              }
+              prevEnd = r.end;
+              const lead = r.end - a;
+              leadSum += lead; leadCnt++;
+              if (lead > maxLead) maxLead = lead;
+            }
+          }
+          return {
+            durationSec: arrivals[arrivals.length - 1],
+            oldGaps,
+            newGaps,
+            prematureGaps,
+            overlaps: countOverlaps(jCtx.sources),
+            avgLead: +(leadSum / Math.max(1, leadCnt)).toFixed(4),
+            maxLead: +maxLead.toFixed(4),
+          };
+        } finally {
+          liveAudio.CUSHION_SEC = savedCushion;
+        }
+      }
+      const jitter = replayJitter(liveAudio.CUSHION_SEC);
+      jitter.gaps150 = replayJitter(0.15).newGaps;
+
+      // 2a. Stall (2.0 s) + burst of 30 rapid 60 ms packets arriving over 15 ms.
+      const bCtx = attachLiveAudio(48000);
+      bCtx.currentTime = 0;
+      liveAudio._push(wavHeader());
+      for (let i = 0; i < 6; i++) { bCtx.currentTime = i * 0.06; liveAudio._push(pkt); }
+      const tBurstStart = 0.36 + 2.0;
+      for (let i = 0; i < 30; i++) {
+        bCtx.currentTime = tBurstStart + i * 0.0005;
+        liveAudio._push(pkt);
+      }
+      const bActive = bCtx.sources.filter(r => !r.stopCalled);
+      const burstLag = bActive.length ? Math.max(...bActive.map(r => r.end)) - bCtx.currentTime : 0;
+      const burst = {
+        overlaps: countOverlaps(bCtx.sources),
+        finalLag: +burstLag.toFixed(4),
+        activeCount: bActive.length,
+      };
+
+      // 2b. Stall (2.0 s) + single coalesced 1.8 s (28,800-byte) read.
+      const cCtx = attachLiveAudio(48000);
+      cCtx.currentTime = 0;
+      liveAudio._push(wavHeader());
+      for (let i = 0; i < 6; i++) { cCtx.currentTime = i * 0.06; liveAudio._push(pkt); }
+      cCtx.currentTime = 0.36 + 2.0;
+      liveAudio._push(sinePcmBytes(14400, 1000, 12000, 0));
+      const cActive = cCtx.sources.filter(r => !r.stopCalled);
+      const coalLag = cActive.length ? Math.max(...cActive.map(r => r.end)) - cCtx.currentTime : 0;
+      const coalesced = {
+        overlaps: countOverlaps(cCtx.sources),
+        finalLag: +coalLag.toFixed(4),
+        activeCount: cActive.length,
+      };
+
+      // 2c. M1 regression: ~100 ms queued + single 300 ms coalesced read fits within 500 ms cap.
+      const qCtx = attachLiveAudio(48000);
+      qCtx.currentTime = 0;
+      liveAudio._push(wavHeader());
+      liveAudio._push(pkt);
+      qCtx.currentTime = 0.18;
+      liveAudio._push(sinePcmBytes(2400, 1000, 12000, 480));
+      const qStopped = qCtx.sources.filter(r => r.stopCalled).length;
+      let qGaps = 0, qPrevEnd = 0;
+      for (const r of qCtx.sources) {
+        if (qPrevEnd > 0 && r.start > qPrevEnd + 1e-4) qGaps++;
+        qPrevEnd = r.end;
+      }
+      const qActive = qCtx.sources.filter(r => !r.stopCalled);
+      const qLag = qActive.length ? Math.max(...qActive.map(r => r.end)) - qCtx.currentTime : 0;
+      const queuedFit = {
+        gaps: qGaps,
+        stoppedCount: qStopped,
+        overlaps: countOverlaps(qCtx.sources),
+        finalLag: +qLag.toFixed(4),
+        activeCount: qActive.length,
+      };
+
+      // 3. Continuous resampling at 48 kHz and 44.1 kHz across hostile splits.
+      function runResampleTest(rate) {
+        const rCtx = attachLiveAudio(rate);
+        const hdr = wavHeader();
+        const hdrSplits = [10, 17, 17];
+        let hp = 0;
+        rCtx.currentTime = 0;
+        for (const sz of hdrSplits) {
+          liveAudio._push(hdr.subarray(hp, hp + sz));
+          hp += sz;
+        }
+        const total8k = 9600; // 1.2 s
+        const pcm = sinePcmBytes(total8k, 3000, 30000, 0);
+        const chunkSizes = [3, 15, 275, 960, 1601, 7, 421];
+        const seams = [];
+        let p = 0, ci = 0, carryBytes = 0, outCount = 0;
+        let tNow = 0;
+        while (p < pcm.length) {
+          const sz = Math.min(chunkSizes[ci % chunkSizes.length], pcm.length - p);
+          const ch = pcm.subarray(p, p + sz);
+          p += sz; ci++;
+          const prevSrcLen = rCtx.sources.length;
+          // Advance clock by processed PCM duration so we test resampling without cap-drops.
+          const totalBytes = ch.length + carryBytes;
+          const fullSamples = Math.floor(totalBytes / 2);
+          carryBytes = totalBytes % 2;
+          tNow += fullSamples / 8000;
+          rCtx.currentTime = tNow;
+          liveAudio._push(ch);
+          for (let k = prevSrcLen; k < rCtx.sources.length; k++) outCount += rCtx.sources[k].data.length;
+          if (rCtx.sources.length > prevSrcLen) seams.push(outCount);
+        }
+        const overlaps = countOverlaps(rCtx.sources);
+        const res = analyzeTone(rCtx, 3000, seams.slice(0, -1));
+        const expected = Math.floor((total8k - 12 - 1) * rate / 8000) + 1;
+        return { ...res, overlaps, expected, driftSamples: Math.abs(res.total - expected) };
+      }
+
+      const rs48 = runResampleTest(48000);
+      const rs44 = runResampleTest(44100);
+      liveAudio.stop();
+      liveAudio.ctx = null;
+      return { jitter, burst, coalesced, queuedFit, rs48, rs44, minLeadSec: liveAudio.MIN_LEAD_SEC };
+    })()`);
+
+    ok(
+      `old 50 ms floor has >= 10 gaps on weak-WiFi trace (got ${sim.jitter.oldGaps})`,
+      sim.jitter.oldGaps >= 10,
+    );
+    ok(
+      `liveAudio cuts gaps to 1 with 0 premature gaps & beats 150 ms cushion (new=${sim.jitter.newGaps}, gaps150=${sim.jitter.gaps150}, premature=${sim.jitter.prematureGaps}, old=${sim.jitter.oldGaps})`,
+      sim.minLeadSec === 0.005 &&
+        sim.jitter.newGaps === 1 &&
+        sim.jitter.prematureGaps === 0 &&
+        sim.jitter.gaps150 > sim.jitter.newGaps,
+    );
+    ok(
+      `weak-WiFi replay has 0 overlaps & bounded lead (overlaps=${sim.jitter.overlaps}, avg=${sim.jitter.avgLead}s, max=${sim.jitter.maxLead}s)`,
+      sim.jitter.overlaps === 0 && sim.jitter.avgLead < 0.5 && sim.jitter.maxLead <= 0.501,
+    );
+    ok(
+      `stall+burst catch-up has 0 overlaps & lag <= 0.501s (overlaps=${sim.burst.overlaps}, lag=${sim.burst.finalLag}s)`,
+      sim.burst.overlaps === 0 && sim.burst.finalLag <= 0.501 && sim.burst.activeCount > 0,
+    );
+    ok(
+      `stall+coalesced read has 0 overlaps & lag <= 0.501s (overlaps=${sim.coalesced.overlaps}, lag=${sim.coalesced.finalLag}s)`,
+      sim.coalesced.overlaps === 0 && sim.coalesced.finalLag <= 0.501 && sim.coalesced.activeCount > 0,
+    );
+    ok(
+      `queued 100 ms + 300 ms coalesced read plays continuously with 0 gaps/stops/overlaps (gaps=${sim.queuedFit.gaps}, stopped=${sim.queuedFit.stoppedCount}, overlaps=${sim.queuedFit.overlaps}, lag=${sim.queuedFit.finalLag}s)`,
+      sim.queuedFit.gaps === 0 &&
+        sim.queuedFit.stoppedCount === 0 &&
+        sim.queuedFit.overlaps === 0 &&
+        sim.queuedFit.finalLag <= 0.501 &&
+        sim.queuedFit.activeCount > 0,
+    );
+    ok(
+      `48 kHz hostile-split 3 kHz SNR >= 40 dB, seam < 0.01, drift <= 2 (snr=${sim.rs48.snr} dB, seam=${sim.rs48.maxSeamErr}, drift=${sim.rs48.driftSamples})`,
+      sim.rs48.snr >= 40 && sim.rs48.maxSeamErr < 0.01 && sim.rs48.overlaps === 0 && sim.rs48.driftSamples <= 2,
+    );
+    ok(
+      `44.1 kHz hostile-split 3 kHz SNR >= 40 dB, seam < 0.01, drift <= 2 (snr=${sim.rs44.snr} dB, seam=${sim.rs44.maxSeamErr}, drift=${sim.rs44.driftSamples})`,
+      sim.rs44.snr >= 40 && sim.rs44.maxSeamErr < 0.01 && sim.rs44.overlaps === 0 && sim.rs44.driftSamples <= 2,
+    );
+
+    // Lifecycle invariants: 409 error handling & stopping on SD tab switch.
+    await s.ctl({ fail: { 'audio-live': 409 }, clear: 1 });
+    await s.click('#audio-toggle');
+    ok(
+      '409 on audio-live shows error and resets sound off',
+      await s.until(
+        `vis($('error')) && liveAudio.isOn() === false && $('audio-toggle').getAttribute('aria-pressed') === 'false'`,
+      ),
+    );
+    await s.ctl({ fail: {}, audio_tone: 3000, clear: 1 });
+    await s.ev(`(window.__rec.sources.length = 0, 1)`);
+    await s.click('#audio-toggle');
+    await s.until(`liveAudio.isOn() === true && window.__rec.sources.length > 0`);
+    const sdStop = await s.ev(`(() => {
+      const before = window.__rec.sources.filter(r => !r.stopCalled);
+      q('[data-v=v-sd]').click();
+      return {
+        off: liveAudio.isOn() === false && $('audio-toggle').getAttribute('aria-pressed') === 'false',
+        stoppedAll: before.length > 0 && before.every(r => r.stopCalled && r.stopArg === 0),
+      };
+    })()`);
+    ok('switching to SD tab stops sound immediately', sdStop.off && sdStop.stoppedAll);
+  },
 };
 const names = Object.keys(G).filter((k) => !only || only.split(',').includes(k));
 let q = [...names];
