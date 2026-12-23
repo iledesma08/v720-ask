@@ -46,6 +46,13 @@ Hosts > Proxy Hosts > Add Proxy Host (edit the existing `<cam-domain>` host):
   - Access List: the list enforcing auth (create under Access Lists;
     do not leave as Publicly Accessible).
 
+- Advanced tab:
+  - Set `proxy_buffering off;` so live audio (`/dev/ap-camera/audio-live`)
+    is not delayed by proxy buffering.
+  - Set `proxy_read_timeout 960s;` so SD downloads (`POST /dev/sd/download`)
+    do not fail with `504 Gateway Time-out` at Nginx's 60 s default while
+    the transfer and ffmpeg transcode finish.
+
 Paths end up fused same-origin, e.g.:
 
 - `http://<cam-domain>/` (static page from :8000)

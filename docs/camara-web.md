@@ -51,6 +51,10 @@ A reverse proxy in front must not buffer live audio. In NPM, set
 `proxy_buffering off` for this proxy host. If the proxy buffers
 `/dev/ap-camera/audio-live`, sound arrives late.
 
+SD downloads (`POST /dev/sd/download`) hold the HTTP response until the
+transfer and ffmpeg transcode finish, so also set `proxy_read_timeout 960s;`
+in NPM to avoid `504` errors at Nginx's 60 s default.
+
 ## 5. Test
 
 ```bash

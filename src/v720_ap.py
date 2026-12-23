@@ -8,13 +8,23 @@ from prot_json_udp import prot_json_udp
 from prot_xml_udp import prot_xml_udp
 from prot_ap import prot_ap
 from prot_udp import prot_udp
+import json
+import time
+from netcl_tcp import HeartbeatSkip
 
 
 class v720_ap:
+    SD_RECV_SLICE = 1.0
+    SD_IDLE_TIMEOUT = 25.0
+    SD_TOTAL_TIMEOUT = 600.0
+    SD_HEARTBEAT_INTERVAL = 5.0
+    SD_CONFIRM_INTERVAL = 0.1
+
     def __init__(self, socket: netcl) -> None:
         self._socket = socket
         self.dev_id = None
         self.forward_id = None
+        self.last_file_status = None
 
     def _rcv(self):
         return self._socket.recv()
@@ -30,54 +40,53 @@ class v720_ap:
         with received pkg_ids every 100 ms — required or the camera stops
         pushing mid-transfer (seen on live and on file downloads).
         """
-        heartbeat_cnt = 0
-        import time
-        last_heartbeat = time.time()
+        last_heartbeat = time.monotonic()
         heartbeat_interval = 5
+        heartbeat_cnt = 0
         pending = []
-        last_confirm = time.time()
+        last_confirm = time.monotonic()
         while True:
             try:
-                current_time = time.time()
-                if current_time - last_heartbeat > heartbeat_interval:
-                    self.ping()
-                    last_heartbeat = current_time
-                    heartbeat_cnt = 0
+                now = time.monotonic()
+                if now - last_heartbeat >= heartbeat_interval:
+                    self._socket.send(
+                        prot_udp(cmd=cmd_udp.P2P_UDP_CMD_HEARTBEAT).req())
+                    last_heartbeat = now
 
                 _bf = self._rcv()
                 if _bf is not None and len(_bf) > 0:
                     pkg = prot_udp.resp(_bf)
                     if pkg is not None:
+                        heartbeat_cnt = 0
                         if confirm:
                             pending.append(pkg._pkg_id)
                         if on_pkg_recv is not None and callable(on_pkg_recv):
                             on_pkg_recv(pkg)
-
-                        heartbeat_cnt = 0
                 else:
-                    # print('--- bf is none')
                     break
-                if confirm and current_time - last_confirm >= 0.1:
+                now = time.monotonic()
+                if confirm and pending and now - last_confirm >= 0.1:
                     payload = bytearray()
                     for pid in pending:
                         payload.extend(int.to_bytes(pid, 4, 'little'))
-                    pending.clear()
                     try:
                         self._socket.send(prot_udp(
                             payload=payload,
                             cmd=cmd_udp.P2P_UDP_CMD_RETRANSMISSION_CONFIRM,
                         ).req())
-                    except (OSError, IOError):
+                    except OSError:
                         break
-                    last_confirm = current_time
-            except timeout as ex:
-                # print('--- timeout: ', ex)
+                    pending.clear()
+                    last_confirm = now
+            except timeout:
                 break
-            except IOError:
-                # print('--- skip heartbit ')
+            except HeartbeatSkip:
                 heartbeat_cnt += 1
                 if heartbeat_cnt > 5:
                     break
+                continue
+            except OSError:
+                break
 
     def _json_req(self, prot: dict, deal_flag = 0, fwd_id = prot_json_udp.DEFAULT_FORWARD_ID) -> prot_json_udp:
         r = prot_json_udp.resp(self._req(prot_json_udp(json=prot, _deal_flag = deal_flag, _forward_id = fwd_id).req()))
@@ -276,24 +285,169 @@ class v720_ap:
                             })
         return r.json if r is not None else None
 
-    def get_file(self, date: int, hours: int, minute: int, on_pkg_recv: callable = None) -> prot_json_udp:
-        r = self._json_req({
+    def _wait_sd_start(self, start_timeout: float,
+                       max_drain: int = 30) -> prot_json_udp:
+        raw_sock = getattr(self._socket, '_socket', None)
+        prev_timeout = raw_sock.gettimeout() if raw_sock is not None else None
+        deadline = time.monotonic() + start_timeout
+        try:
+            for _ in range(max_drain + 1):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                if raw_sock is not None:
+                    raw_sock.settimeout(remaining)
+                try:
+                    raw = self._rcv()
+                except timeout:
+                    continue
+                except HeartbeatSkip:
+                    continue
+                except OSError:
+                    return None
+                if not raw:
+                    return None
+                r = prot_json_udp.resp(raw)
+                if r is not None and r.json.get('code') == cmd_udp.CODE_SDCARD_RSP_START_STREAM:
+                    if 'devId' in r.json:
+                        self.dev_id = r.json['devId']
+                    if 'forwardId' in r.json:
+                        self.forward_id = r.json['forwardId']
+                    return r
+            return None
+        finally:
+            if raw_sock is not None:
+                try:
+                    raw_sock.settimeout(prev_timeout)
+                except OSError:
+                    pass
+
+    def _recv_sd_stream(self, on_avi: callable, *,
+                        idle_timeout: float, total_timeout: float) -> str:
+        raw_sock = getattr(self._socket, '_socket', None)
+        prev_timeout = None
+        if raw_sock is not None:
+            prev_timeout = raw_sock.gettimeout()
+            eff_slice = min(self.SD_RECV_SLICE, max(0.05, min(idle_timeout, total_timeout) / 4.0))
+            raw_sock.settimeout(eff_slice)
+
+        started = time.monotonic()
+        last_progress = started
+        last_heartbeat = started
+        last_confirm = started
+        pending = []
+
+        def _flush_confirm() -> bool:
+            if not pending:
+                return True
+            payload = bytearray()
+            for pid in pending:
+                payload.extend(int.to_bytes(pid, 4, 'little'))
+            try:
+                self._socket.send(prot_udp(
+                    payload=payload,
+                    cmd=cmd_udp.P2P_UDP_CMD_RETRANSMISSION_CONFIRM,
+                ).req())
+            except OSError:
+                return False
+            pending.clear()
+            return True
+
+        try:
+            while True:
+                now = time.monotonic()
+                if now - last_progress >= idle_timeout or now - started >= total_timeout:
+                    return 'timeout'
+                if now - last_heartbeat >= self.SD_HEARTBEAT_INTERVAL:
+                    try:
+                        self._socket.send(
+                            prot_udp(cmd=cmd_udp.P2P_UDP_CMD_HEARTBEAT).req())
+                    except OSError:
+                        return 'error'
+                    last_heartbeat = now
+
+                try:
+                    _bf = self._rcv()
+                except timeout:
+                    if pending:
+                        if not _flush_confirm():
+                            return 'error'
+                        last_confirm = time.monotonic()
+                    continue
+                except HeartbeatSkip:
+                    continue
+                except OSError:
+                    return 'error'
+
+                if not _bf:
+                    return 'eof'
+
+                pkg = prot_udp.resp(_bf)
+                if pkg is None:
+                    continue
+
+                now = time.monotonic()
+                if pkg.cmd == cmd_udp.P2P_UDP_CMD_AVI:
+                    last_progress = now
+                    pending.append(pkg._pkg_id)
+                    on_avi(pkg)
+                elif pkg.cmd == cmd_udp.P2P_UDP_CMD_JSON:
+                    try:
+                        msg = json.loads(
+                            bytes(pkg.payload).decode('utf-8', errors='replace'))
+                    except (ValueError, TypeError):
+                        msg = None
+                    if isinstance(msg, dict):
+                        code = msg.get('code')
+                        if code == cmd_udp.CODE_SDCARD_RSP_MEDIA_STREAM_END:
+                            return 'end_411'
+                        if code == cmd_udp.CODE_SDCARD_RSP_STOP_STREAM:
+                            return 'stop_409'
+
+                if pending and now - last_confirm >= self.SD_CONFIRM_INTERVAL:
+                    if not _flush_confirm():
+                        return 'error'
+                    last_confirm = now
+        finally:
+            if raw_sock is not None:
+                try:
+                    raw_sock.settimeout(prev_timeout)
+                except OSError:
+                    pass
+
+    def get_file(self, date: int, hours: int, minute: int,
+                 on_pkg_recv: callable = None, *,
+                 idle_timeout: float = SD_IDLE_TIMEOUT,
+                 total_timeout: float = SD_TOTAL_TIMEOUT):
+        self.last_file_status = None
+        req = prot_json_udp(json={
             'code': cmd_udp.CODE_SDCARD_REQ_START_STREAM,
             'devTarget': prot_json_udp.DEFAULT_DEV_TARGET,
             'date': date,
             'hours': hours,
             'minute': minute,
-        })
+        }).req()
+        try:
+            self._socket.send(req)
+        except OSError:
+            self.last_file_status = 'error'
+            return None
+
+        r = self._wait_sd_start(min(15.0, idle_timeout))
         if r is not None and 'status' in r.json and r.json['status'] == 200:
             ret = bytearray()
 
-            def on_rcv(pkg: prot_udp):
+            def on_avi(pkg: prot_udp):
                 if on_pkg_recv is not None and callable(on_pkg_recv):
-                    on_pkg_recv(pkg._pkg_id, pkg._len)
-
+                    on_pkg_recv(pkg._pkg_id, len(pkg.payload))
                 ret.extend(pkg.payload)
 
-            self._rcv_video_frame(on_rcv, confirm=True)
+            self.last_file_status = self._recv_sd_stream(
+                on_avi,
+                idle_timeout=idle_timeout,
+                total_timeout=total_timeout,
+            )
             return (r.json, ret)
 
+        self.last_file_status = 'rejected' if r is not None else 'error'
         return (r.json, None) if r is not None else None
