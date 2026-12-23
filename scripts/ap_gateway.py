@@ -11,6 +11,7 @@ Usage (Pi, wlan0 -> Nax_*):
 Routes:
     GET /dev/list                  JSON [{"uid":"ap-camera",...}]
     GET /dev/ap-camera/live        multipart/x-mixed-replace MJPEG
+    GET /dev/ap-camera/audio-live  streaming audio/wav from active live session
     GET /dev/ap-camera/snapshot    single image/jpeg
     GET /dev/settings              runtime settings JSON
     POST /dev/settings             validate + persist settings JSON
@@ -18,12 +19,13 @@ Routes:
 
 Each viewer opens its own camera connection and closes it (code 0)
 on disconnect, so the camera never stays poisoned (see #10).
-Single viewer at a time: a second /live waits for the first to leave.
+Single viewer at a time: a second /live gets 503 camera busy.
 """
 
 import argparse
 import json
 import logging
+import math
 import os
 import queue
 import sys
@@ -56,6 +58,7 @@ DEFAULT_SETTINGS = {
     "alert_end_hour": 5,
     "alert_cooldown_sec": 300.0,
     "snap_retention_days": 7.0,
+    "ptz_step_ms": 200,
 }
 
 
@@ -118,6 +121,16 @@ def _load_settings():
     except (TypeError, ValueError):
         rd = out["snap_retention_days"]
     out["snap_retention_days"] = min(max(rd, 0.0), 365.0)
+    raw_ps = data.get("ptz_step_ms", out["ptz_step_ms"])
+    try:
+        if isinstance(raw_ps, bool):
+            raise TypeError("bool")
+        ps = float(raw_ps)
+        if not math.isfinite(ps):
+            raise ValueError("non-finite")
+    except (TypeError, ValueError):
+        ps = out["ptz_step_ms"]
+    out["ptz_step_ms"] = min(max(int(round(ps)), 80), 1000)
     return out
 
 
@@ -211,6 +224,19 @@ def _validate_settings(data):
         if not 0.0 <= rd <= 365.0:
             return None, "snap_retention_days must be 0..365"
         cleaned["snap_retention_days"] = rd
+    if "ptz_step_ms" in data:
+        raw_ps = data["ptz_step_ms"]
+        if isinstance(raw_ps, bool):
+            return None, "ptz_step_ms must be a number"
+        try:
+            ps = float(raw_ps)
+        except (TypeError, ValueError):
+            return None, "ptz_step_ms must be a number"
+        if not math.isfinite(ps):
+            return None, "ptz_step_ms must be a number"
+        if not 80.0 <= ps <= 1000.0:
+            return None, "ptz_step_ms must be 80..1000"
+        cleaned["ptz_step_ms"] = int(round(ps))
     return cleaned, None
 
 
@@ -267,7 +293,10 @@ _send_lock = threading.Lock()
 # Socket of the active live viewer, if any: PTZ rides on it so moving
 # works while watching (STA precedent: control + media over one TCP).
 _live_sock = None
+_live_gen = 0
 _live_sock_lock = threading.Lock()
+_AUDIO_WRITE_TIMEOUT = 2.0
+_AUDIO_WAIT_TIMEOUT = 0.25
 
 
 def _send_pkt(sock, data) -> None:
@@ -275,10 +304,79 @@ def _send_pkt(sock, data) -> None:
         sock.send(data)
 
 
-def _live_register(sock) -> None:
-    global _live_sock
+def _live_get():
     with _live_sock_lock:
-        _live_sock = sock
+        return _live_sock
+
+
+def _live_register(sock) -> None:
+    global _live_sock, _live_gen
+    # Lock order: _audio_lock (_live_audio_cond) -> _live_sock_lock.
+    with _live_audio_cond:
+        with _live_sock_lock:
+            _live_sock = sock
+            _live_gen += 1
+        _live_audio_log.clear()
+        _live_audio_seq[0] += 1
+        _live_audio_cond.notify_all()
+
+
+def _live_clear_if(sock) -> None:
+    """Clear _live_sock only if it still refers to sock, waking listeners."""
+    global _live_sock, _live_gen
+    with _live_audio_cond:
+        with _live_sock_lock:
+            if _live_sock is not sock:
+                return
+            _live_sock = None
+            _live_gen += 1
+        _live_audio_log.clear()
+        _live_audio_seq[0] += 1
+        _live_audio_cond.notify_all()
+
+
+def _live_session() -> tuple[bool, int]:
+    """(active, generation) for the current live session."""
+    with _live_sock_lock:
+        return _live_sock is not None, _live_gen
+
+
+def _conn_closed(sock) -> bool:
+    """True when the peer closed or reset a socket (non-blocking check)."""
+    if sock is None:
+        return False
+    import select as _select
+    import socket as _socket
+
+    try:
+        readable, _, _ = _select.select([sock], [], [], 0)
+        if not readable:
+            return False
+        flags = _socket.MSG_PEEK | getattr(_socket, "MSG_DONTWAIT", 0)
+        return sock.recv(1, flags) == b""
+    except BlockingIOError:
+        return False
+    except (OSError, ValueError):
+        return True
+
+
+def _wav_header_s16le_8k_mono() -> bytes:
+    """44-byte WAV header: PCM s16le 8 kHz mono, streaming size placeholder.
+
+    Matches the s16le assumption already used for clip muxing. Data size
+    is a large placeholder so browsers play it as a stream.
+    """
+    import struct as _struct
+
+    data_size = 0x7FFFFFFF
+    return (
+        b"RIFF"
+        + _struct.pack("<I", 36 + data_size)
+        + b"WAVEfmt "
+        + _struct.pack("<IHHIIHH", 16, 1, 1, 8000, 8000 * 2, 2, 16)
+        + b"data"
+        + _struct.pack("<I", data_size)
+    )
 
 # Latest completed JPEG per gateway, published by the live reader thread.
 # Lets /snapshot serve from cache while a viewer holds the camera lock.
@@ -291,15 +389,27 @@ _audio_lock = threading.Lock()
 _audio_chunks: list = []
 # ~32s of 8kHz mono: plenty for any clip mux, bounds hours-long viewing.
 _audio_cap = 256 * 1024
+# Live-audio broadcast: same packets mirrored into a bounded log so the
+# audio-live endpoint can stream from the active live session without a
+# second camera connection (single viewer). Clip drain only clears
+# _audio_chunks, never this log.
+import collections as _collections
+
+_live_audio_log: "_collections.deque[bytes]" = _collections.deque(maxlen=64)
+_live_audio_seq = [0]
+_live_audio_cond = threading.Condition(_audio_lock)
 
 
 def _push_audio(data: bytes) -> None:
     """Append a live audio packet, dropping oldest beyond the cap."""
-    with _audio_lock:
+    with _live_audio_cond:
         _audio_chunks.append(data)
         total = sum(len(c) for c in _audio_chunks)
         while total > _audio_cap and len(_audio_chunks) > 1:
             total -= len(_audio_chunks.pop(0))
+        _live_audio_log.append(bytes(data))
+        _live_audio_seq[0] += 1
+        _live_audio_cond.notify_all()
 
 
 def _sd_call(fn):
@@ -1418,6 +1528,8 @@ class Handler(BaseHTTPRequestHandler):
             self._snapshot()
         elif route == f"/dev/{UID}/live":
             self._live()
+        elif route == f"/dev/{UID}/audio-live":
+            self._audio_live()
         elif route == "/dev/sd/dates":
             dates = _sd_call(lambda cam: cam.sdcard_datelist())
             if dates is None:
@@ -1756,7 +1868,6 @@ class Handler(BaseHTTPRequestHandler):
         media share one TCP, STA precedent); else a dedicated connection.
         Sends are fire-and-forget repeats every 80 ms, like the vendor app.
         """
-        global _live_sock
         try:
             direction = int(query.get("dir", ["-1"])[0])
         except ValueError:
@@ -1767,21 +1878,21 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(b"bad direction")
             return
         try:
-            ms = int(query.get("ms", ["400"])[0])
+            raw_ms = float(query.get("ms", ["400"])[0])
+            if not math.isfinite(raw_ms):
+                raise ValueError("non-finite")
+            ms = int(round(raw_ms))
         except ValueError:
             ms = 400
         ms = min(max(ms, 80), 2000)
 
-        with _live_sock_lock:
-            shared = _live_sock
+        shared = _live_get()
         if shared is not None:
             try:
                 _ptz_repeat(shared, direction, ms)
             except Exception as exc:  # noqa: BLE001 - stale socket: fall through
                 log("ap-gateway").warn("ptz: shared socket dead (%s)", exc)
-                with _live_sock_lock:
-                    if _live_sock is shared:
-                        _live_sock = None
+                _live_clear_if(shared)
                 shared = None
             else:
                 body = json.dumps({"moved": direction, "ms": ms,
@@ -1818,7 +1929,6 @@ class Handler(BaseHTTPRequestHandler):
         """Toggle the IR LED: ?on=0|1. Manual only (#28 phase 1);
         the camera's own ON behavior is already automatic.
         """
-        global _live_sock
         from v720_ap import v720_ap
 
         on = query.get("on", [""])[0]
@@ -1828,8 +1938,7 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(b"on must be 0|1")
             return
         ena = on == "1"
-        with _live_sock_lock:
-            shared = _live_sock
+        shared = _live_get()
         if shared is not None:
             try:
                 from prot_ap import prot_ap
@@ -1842,9 +1951,7 @@ class Handler(BaseHTTPRequestHandler):
                 }).req())
             except Exception as exc:  # noqa: BLE001 - stale: fall through
                 log("ap-gateway").warn("ir: shared socket dead (%s)", exc)
-                with _live_sock_lock:
-                    if _live_sock is shared:
-                        _live_sock = None
+                _live_clear_if(shared)
                 shared = None
             else:
                 body = json.dumps({"ir": 1 if ena else 0,
@@ -2086,6 +2193,89 @@ class Handler(BaseHTTPRequestHandler):
                     pass
             _live_register(None)
             _cam_release()
+
+    def _audio_live(self):
+        """Stream live audio from the active live session (no new camera conn).
+
+        409 {"error": "no-live"} when no live viewer holds the session,
+        distinct from 503 camera busy. Streams a WAV (s16le 8 kHz mono)
+        header plus raw chunks mirrored from the live reader, so video
+        and audio stay simultaneous on the single-viewer camera.
+        """
+        with _live_audio_cond:
+            active, session_gen = _live_session()
+        if not active:
+            body = json.dumps({"error": "no-live"}).encode()
+            self._send(409, "application/json",
+                       len(body), [("Connection", "close"),
+                                   ("Cache-Control", "no-store")])
+            self.wfile.write(body)
+            return
+        conn = getattr(self, "connection", None)
+        if conn is not None:
+            try:
+                conn.settimeout(_AUDIO_WRITE_TIMEOUT)
+            except OSError:
+                return
+
+        def _same_session() -> bool:
+            act, gen = _live_session()
+            return act and gen == session_gen
+
+        try:
+            self.send_response(200)
+            self.send_header("Content-type", "audio/wav")
+            self.send_header("Connection", "close")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Pragma", "no-cache")
+            self.end_headers()
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
+            return
+        try:
+            self.wfile.write(_wav_header_s16le_8k_mono())
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
+            return
+
+        def _write(chunk: bytes) -> bool:
+            if self.wfile.closed or not _same_session():
+                return False
+            try:
+                self.wfile.write(chunk)
+            except (BrokenPipeError, ConnectionResetError, TimeoutError,
+                    OSError):
+                return False
+            return True
+
+        with _live_audio_cond:
+            if not _same_session():
+                return
+            # Start at the live edge: send at most the latest chunk to
+            # align the decoder, then only fresh arrivals. Stale backlog
+            # would delay playback by seconds.
+            prime = list(_live_audio_log)[-1:]
+            seen = _live_audio_seq[0]
+        for chunk in prime:
+            if not _write(chunk):
+                return
+        while not self.wfile.closed and _same_session():
+            if _conn_closed(conn):
+                return
+            with _live_audio_cond:
+                if _live_audio_seq[0] == seen and _same_session():
+                    _live_audio_cond.wait(timeout=_AUDIO_WAIT_TIMEOUT)
+                if not _same_session():
+                    return
+                if _live_audio_seq[0] == seen:
+                    continue
+                gap = _live_audio_seq[0] - seen
+                fresh = list(_live_audio_log)[max(
+                    0, len(_live_audio_log) - gap):]
+                seen = _live_audio_seq[0]
+            for chunk in fresh:
+                if not _write(chunk):
+                    return
+            if getattr(self.wfile, "closed", False):
+                return
 
 
 def main() -> int:
