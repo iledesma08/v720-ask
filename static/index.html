@@ -383,7 +383,7 @@ dialog#viewer::backdrop { background: rgb(0 0 0 / 82%); }
         <button type="button" class="btn ghost icon" id="mnext" aria-label="Next month" title="Next month"><svg class="i"><use href="#ic-r"/></svg></button>
       </div>
       <div class="cal" id="cal"></div>
-      <p class="note">Times are in UTC. The camera stops recording while a file downloads.</p>
+      <p class="note">New recordings use Córdoba time (UTC-3); older ones may be in UTC. The camera stops recording while a file downloads.</p>
     </div>
     <div>
       <h2 class="sd-list-head" id="sd-day-title">Select a day</h2>
@@ -1906,13 +1906,13 @@ function renderSdFiles(dateStr, files) {
       var btn = document.createElement('button');
       btn.type = 'button'; btn.className = 'btn ghost'; btn.dataset.sdDl = '1';
       btn.disabled = cam.ops.length > 0;
-      btn.setAttribute('aria-label', 'Save ' + heading + ' ' + hh + ':' + mm + ' UTC to Pi');
+      btn.setAttribute('aria-label', 'Save ' + heading + ' ' + hh + ':' + mm + ' to Pi');
       btn.innerHTML = '<svg class="i"><use href="#ic-dl"/></svg>Save to Pi';
       btn.onclick = function () {
         if (cam.ops.length > 0) { return; }
         clearError();
         btn.dataset.saving = '1'; btn.disabled = true; btn.textContent = 'Saving…';
-        var dlOp = cam.beginOp('sd-download', 'Saving ' + hh + ':' + mm + ' UTC from SD card…', 'Saving from SD');
+        var dlOp = cam.beginOp('sd-download', 'Saving ' + hh + ':' + mm + ' from SD card…', 'Saving from SD');
         fetch('dev/sd/download?date=' + encodeURIComponent(dateStr) + '&hours=' + f.hours + '&minute=' + f.minute, {
           method: 'POST', cache: 'no-store'
         })

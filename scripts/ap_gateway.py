@@ -34,6 +34,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
+from camclock import camera_unix_timer, cordoba_now  # noqa: E402
 from log import log  # noqa: E402
 
 CAMERA = ("192.168.169.1", 6123)
@@ -1005,20 +1006,7 @@ def _auto_clip(seconds: float, tag: str):
     print(f"facewatch: auto-clip saved {name}", flush=True)
 
 
-def _cordoba_now():
-    """Current wall time in America/Argentina/Cordoba.
-
-    Falls back to fixed UTC-3 (Cordoba has no DST) when the tz database
-    is unavailable, e.g. slim containers without tzdata.
-    """
-    import datetime as _dt
-
-    try:
-        from zoneinfo import ZoneInfo
-        tz = ZoneInfo("America/Argentina/Cordoba")
-    except Exception:  # noqa: BLE001
-        tz = _dt.timezone(_dt.timedelta(hours=-3), "ART")
-    return _dt.datetime.now(tz)
+_cordoba_now = cordoba_now
 
 
 def _hour_in_window(hour, start, end):
@@ -1321,7 +1309,7 @@ def _open_cam(host, port, attempts=2):
         try:
             sock.open()
             sock._socket.settimeout(4)
-            now = int(_time.time())
+            now = camera_unix_timer()
             _resync_request(
                 sock,
                 prot_udp(cmd=cmd_udp.P2P_UDP_CMD_LIVE_MOTION).req(),
@@ -1365,15 +1353,13 @@ def _open_cam(host, port, attempts=2):
 def _open_video(sock):
     """Ask the camera to start pushing audio+video (fire and forget;
     the ack arrives in-stream and is ignored by the reader)."""
-    import time as _time
-
     from prot_ap import prot_ap
     import cmd_udp
 
     sock.send(prot_ap(content={
         "code": cmd_udp.CODE_FORWARD_OPEN_A_OPEN_V,
         "devTarget": "deadbeef",
-        "unixTimer": int(_time.time()),
+        "unixTimer": camera_unix_timer(),
     }).req())
 
 

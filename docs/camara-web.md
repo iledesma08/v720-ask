@@ -107,7 +107,7 @@ The selection bar then offers download and delete.
 ![SD card tab with a month calendar and the minute-file list for the selected day](images/sd-card.png)
 
 The SD card tab shows a month calendar. Days with recordings are enabled.
-Pick a day to list its minute-files. Times are in UTC. Save to Pi downloads
+Pick a day to list its minute-files. New recordings use Córdoba time (UTC-3); older files recorded before the clock change stay in UTC. Save to Pi downloads
 a file to the Pi and transcodes the AVI to a playable mp4 when transcoding
 succeeds.
 

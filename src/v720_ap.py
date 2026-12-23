@@ -1,7 +1,7 @@
 
 from socket import socket, timeout
-from datetime import datetime
 
+from camclock import camera_unix_timer
 import cmd_udp
 from netcl import netcl
 from prot_json_udp import prot_json_udp
@@ -127,14 +127,14 @@ class v720_ap:
             'code': cmd_udp.CODE_AP_CONNECT,
             'target': prot_json_udp.DEFAULT_DEV_TARGET,
             'token': prot_json_udp.DEFAULT_DEVICE_TOKEN,
-            'unixTimer': int(datetime.timestamp(datetime.now()))
+            'unixTimer': camera_unix_timer()
         })
 
     def baseinfo(self) -> prot_ap:
         return self._ap_req({
             'code': cmd_udp.CODE_FORWARD_DEV_BASE_INFO,
             'devTarget': prot_json_udp.DEFAULT_DEV_TARGET,
-            'unixTimer': int(datetime.timestamp(datetime.now()))
+            'unixTimer': camera_unix_timer()
         })
 
     def ping(self) -> bool:
