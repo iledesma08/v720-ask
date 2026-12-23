@@ -3,6 +3,7 @@
 Uses only localhost loopback and no camera.
 """
 import http.client
+import json
 import os
 import socket
 import sys
@@ -109,6 +110,22 @@ class LiveReleaseTest(_ServerTestCase):
         self.assertTrue(streaming.wait(2))
         self.assertTrue(_wait_free(4))
         self.assertEqual(ag._open_cam.call_count, 1)
+
+
+class VersionTest(_ServerTestCase):
+    def _version(self):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        self.addCleanup(conn.close)
+        conn.request("GET", "/dev/list")
+        return json.loads(conn.getresponse().read())[0]["version"]
+
+    def test_list_reports_the_build(self):
+        with patch.dict(os.environ, {"GATEWAY_VERSION": "abc1234-dirty"}):
+            self.assertEqual(self._version(), "abc1234-dirty")
+
+    def test_build_without_version_is_unknown(self):
+        with patch.dict(os.environ, {"GATEWAY_VERSION": ""}):
+            self.assertEqual(self._version(), "unknown")
 
 
 if __name__ == "__main__":

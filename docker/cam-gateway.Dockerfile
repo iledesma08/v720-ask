@@ -23,4 +23,8 @@ COPY src/ ./src/
 COPY scripts/ ./scripts/
 COPY static/ ./static/
 
+ARG GATEWAY_VERSION=unknown
+ENV GATEWAY_VERSION=$GATEWAY_VERSION
+LABEL org.opencontainers.image.revision=$GATEWAY_VERSION
+
 EXPOSE 8090 8000

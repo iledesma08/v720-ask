@@ -9,7 +9,7 @@ Usage (Pi, wlan0 -> Nax_*):
         --camera 192.168.169.1:6123 --listen 0.0.0.0 --port 8090
 
 Routes:
-    GET /dev/list                  JSON [{"uid":"ap-camera",...}]
+    GET /dev/list                  JSON [{"uid":"ap-camera",...,"version"}]
     GET /dev/ap-camera/live        multipart/x-mixed-replace MJPEG
     GET /dev/ap-camera/audio-live  streaming audio/wav from active live session
     GET /dev/ap-camera/snapshot    single image/jpeg
@@ -1521,7 +1521,8 @@ class Handler(BaseHTTPRequestHandler):
                 [{"uid": UID, "host": CAMERA[0], "port": CAMERA[1],
                   "busy": busy,
                   "busy_secs": round(_time.monotonic() - _cam_holder["since"])
-                  if busy else 0}]
+                  if busy else 0,
+                  "version": os.environ.get("GATEWAY_VERSION") or "unknown"}]
             ).encode()
             self._send(200, "application/json", len(body),
                        [("Connection", "close")])
