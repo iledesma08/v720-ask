@@ -267,13 +267,24 @@ class StallTest(_Case):
             time.sleep(0.8)
             conn.stream("b")
 
-        self.timeouts(1.5, 2.0)
+        self.timeouts(0.4, 2.0)  # the stall outlasts the first-frame wait
         cam = self.camera(script)
         self.serve()
         viewer = self.viewer()
         self.assertEqual(viewer.frame(), _jpeg("a;"))
         self.assertEqual(viewer.frame(), _jpeg("b1;"))
         self.assertEqual(len(cam.conns), 1)
+
+    def test_no_first_frame_gives_up_sooner_than_a_stall(self):
+        self.timeouts(0.4, 4.0)
+        cam = self.camera(lambda conn: None)
+        sock = ag._open_cam(*cam.address)
+        self.addCleanup(ag._close_cam, sock)
+        ag._open_video(sock)
+        start = time.monotonic()
+        self.assertEqual(list(ag._iter_jpegs(sock, lambda: False)), [])
+        self.assertLess(time.monotonic() - start, 1.5)
+        self.assertEqual(self.logs.having("video stalled"), [])
 
     def test_stall_inside_a_header_or_a_packet_keeps_the_framing(self):
         def script(conn):
@@ -597,7 +608,11 @@ class KeepaliveTest(_Case):
         cam = self.one_frame_then_silence()
         with patch.object(socket, "TCP_KEEPCNT", 9999):
             sock = ag._open_cam(*cam.address, attempts=1)
-        sock.close()
+        self.addCleanup(sock.close)
+        # A 1 s probe with the default count would cut a stall short.
+        self.assertEqual([sock._socket.getsockopt(socket.IPPROTO_TCP,
+                                                  getattr(socket, name))
+                          for name in self.OPTIONS], self.defaults())
 
     def test_setting_is_validated(self):
         self.assertIs(ag.DEFAULT_SETTINGS["camera_keepalive"], False)

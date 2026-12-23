@@ -1311,9 +1311,10 @@ def _set_keepalive(raw):
     import socket as _socket
 
     try:
-        # 30 probes: the default 9 would kill it before _STALL_TIMEOUT.
-        for name, value in (("TCP_KEEPIDLE", 1), ("TCP_KEEPINTVL", 1),
-                            ("TCP_KEEPCNT", 30)):
+        # 30 probes: the default 9 would kill it before _STALL_TIMEOUT. Set
+        # first, so that a refusal leaves the system values.
+        for name, value in (("TCP_KEEPCNT", 30), ("TCP_KEEPIDLE", 1),
+                            ("TCP_KEEPINTVL", 1)):
             raw.setsockopt(_socket.IPPROTO_TCP, getattr(_socket, name), value)
     except (AttributeError, OSError) as exc:
         log("ap-gateway").warn("camera keepalive not set (%s)", exc)
