@@ -217,5 +217,36 @@ class SdFileCompatTest(unittest.TestCase):
         self.assertEqual([s["name"] for s in day23], [local_name])
 
 
+class PiFileNamesTest(unittest.TestCase):
+    """FROZEN_EPOCH is 14:13:20 UTC, 11:13:20 in Cordoba, 2026-09-21."""
+
+    def test_snapshot_name_uses_cordoba_time(self):
+        import camclock
+
+        with tempfile.TemporaryDirectory() as d, \
+                patch.object(ag, "SNAP_DIR", d), \
+                patch.object(camclock, "datetime",
+                             _frozen_datetime_cls(FROZEN_EPOCH)):
+            name = ag._save_snapshot(b"jpg", "manual")
+        self.assertEqual(name, "ap-camera-20260921-111320-manual.jpg")
+
+    def test_clip_name_uses_cordoba_time(self):
+        import camclock
+        import cv2
+        import numpy as np
+
+        jpeg = cv2.imencode(".jpg", np.zeros((48, 64, 3), np.uint8))[1].tobytes()
+        with tempfile.TemporaryDirectory() as d, \
+                patch.object(ag, "SNAP_DIR", d), \
+                patch.object(ag, "_open_cam"), \
+                patch.object(ag, "_open_video"), \
+                patch.object(ag, "_close_cam"), \
+                patch.object(ag, "_iter_jpegs", return_value=[jpeg] * 12), \
+                patch.object(camclock, "datetime",
+                             _frozen_datetime_cls(FROZEN_EPOCH)):
+            name = ag._record_clip(1.0)
+        self.assertEqual(name, "ap-camera-20260921-111320.mp4")
+
+
 if __name__ == "__main__":
     unittest.main()

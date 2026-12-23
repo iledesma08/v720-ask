@@ -926,7 +926,6 @@ def _record_clip(seconds: float, tag: str | None = None):
     ("auto", "auto-face") so the gallery can badge them; manual
     recordings pass None.
     """
-    import datetime as _dt
     import time as _time
 
     try:
@@ -958,7 +957,7 @@ def _record_clip(seconds: float, tag: str | None = None):
         return None
     h, w = dec[0].shape[:2]
     os.makedirs(SNAP_DIR, exist_ok=True)
-    stamp = _dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    stamp = cordoba_now().strftime("%Y%m%d-%H%M%S")
     infix = f"-{tag}" if tag in ("auto", "auto-face") else ""
     name = f"{UID}-{stamp}{infix}.mp4"
     path = os.path.join(SNAP_DIR, name)
@@ -1213,10 +1212,8 @@ def _save_snapshot(img: bytes, src: str | None = None) -> str:
     src tags the origin in the file name: manual (button), auto
     (periodic worker), or None (legacy). Face hits get -face on rename.
     """
-    import datetime as _dt
-
     os.makedirs(SNAP_DIR, exist_ok=True)
-    stamp = _dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    stamp = cordoba_now().strftime("%Y%m%d-%H%M%S")
     infix = f"-{src}" if src in ("manual", "auto") else ""
     name = f"{UID}-{stamp}{infix}.jpg"
     path = os.path.join(SNAP_DIR, name)
