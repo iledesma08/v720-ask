@@ -76,10 +76,12 @@ Tap or hold a movement pad button to move the camera. Arrow keys also move
 the camera when the pad has focus. The middle button runs the camera's
 calibration routine once; it does not return to a saved position. Sound shares the live session. It works
 only while the live feed runs, and it is off until you turn it on. If the
-gateway ends the feed, the page notices within about 12 seconds and
-reconnects. If the camera itself drops out, the gateway retries first, and
-the last picture can stay on screen for several minutes. If the page cannot
-connect, it retries at most three times, then shows Reload live.
+gateway ends the feed, the page notices within a few seconds and
+reconnects. If video from the camera stops for more than about 2 seconds,
+the last picture stays on screen, the status changes from Live to "Picture
+paused" and a caption counts the time. Most pauses end on their own. After
+12 seconds without video the gateway reconnects to the camera; if the camera
+stays away, it keeps trying for several minutes. If the page cannot connect, it retries at most three times, then shows Reload live.
 
 Some actions pause live video. Recording a clip, SD card work, a test
 alert, and leaving the Live tab stop live video and sound first. Clip
@@ -157,7 +159,10 @@ picture, and settings fill the screen.
   `alert_start_hour`/`alert_end_hour` (0–23, Córdoba, overnight wrap),
   `alert_cooldown_sec` (30–3600), `snap_retention_days` (0–365, 0 = forever,
   default 7), `night_ir_mode` (off/on; the camera's On is
-  already automatic), `ptz_step_ms` (80–1000, default 200).
+  already automatic), `ptz_step_ms` (80–1000, default 200),
+  `camera_keepalive` (bool, default false; not on the page). Experimental:
+  probes the camera connection every second. It has not been shown to help.
+  It applies to the next connection, so reload the live feed after changing it.
 - Workers re-read the file every loop — no restart needed.
 - Saving `night_ir_mode` on/off also drives the IR LED immediately
   (`POST /dev/ap-camera/ir?on=0|1`, #28 phase 1).

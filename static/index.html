@@ -74,6 +74,7 @@ main { flex: 1; min-height: 0; display: flex; }
 #live { width: 100%; height: 100%; display: block; object-fit: contain; background: #0a0a0a; }
 .frame-overlay { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; padding: 24px; text-align: center; background: #0a0a0a; }
 .frame-overlay p { margin: 0; color: var(--muted); max-width: 36ch; font-size: 13px; }
+.stall { position: absolute; top: 8px; left: 8px; max-width: calc(100% - 16px); margin: 0; padding: 4px 8px; border-radius: var(--r-sm); background: rgb(0 0 0 / 72%); font-size: 12px; font-variant-numeric: tabular-nums; pointer-events: none; }
 .cd-num { font-size: 28px; font-weight: 600; font-variant-numeric: tabular-nums; line-height: 1.1; }
 .cd-track { width: 160px; height: 4px; border-radius: 2px; background: var(--line); overflow: hidden; }
 .cd-bar { height: 100%; width: 100%; background: var(--accent); transform-origin: left; transition: transform .25s linear; }
@@ -265,6 +266,7 @@ dialog#viewer::backdrop { background: rgb(0 0 0 / 82%); }
     <div class="stage">
       <div class="frame">
         <img id="live" alt="Live camera feed" hidden>
+        <p class="stall" id="stall" hidden></p>
         <div class="frame-overlay" id="countdown" hidden>
           <span class="cd-num" id="cd-num">10 s</span>
           <div class="cd-track"><div class="cd-bar" id="cd-bar"></div></div>
@@ -500,6 +502,8 @@ var cam = {
   streamMisses: 0,
   hiddenTimer: null,
   parked: false,
+  frameAge: 0,
+  frameSrc: null,
 
   activeOp: function () { return this.ops.length ? this.ops[this.ops.length - 1] : null; },
 
@@ -623,13 +627,24 @@ var cam = {
     if (this.liveState === 'idle' && !this.parked) { this.startLive(false); }
   },
 
+  /* Seconds the picture on screen has been frozen, or 0. An age read for an
+     earlier stream does not count. */
+  pausedSecs: function () {
+    var shown = activeView === 'v-cam' && this.liveState === 'streaming' && !this.ops.length && this.gatewayFound !== false;
+    return shown && this.frameSrc === liveEl.getAttribute('src') && this.frameAge > 2 ? Math.floor(this.frameAge) : 0;
+  },
+
   syncStatus: function () {
-    var op = this.activeOp();
+    var op = this.activeOp(), paused = this.pausedSecs();
+    $('stall').hidden = !paused;
+    if (paused) {
+      $('stall').textContent = 'Picture paused for ' + (paused < 60 ? paused + ' s' : Math.floor(paused / 60) + ' min') + '. Waiting for the camera.';
+    }
     if (this.gatewayFound === false) { setDot('offline', 'Offline'); return; }
     if (op) { setDot('busy', op.statusText); return; }
     if (this.gatewayBusy) {
       if (this.gatewayBusy === 'live') {
-        if (activeView === 'v-cam' && this.liveState === 'streaming') { setDot('live', 'Live'); }
+        if (activeView === 'v-cam' && this.liveState === 'streaming') { setDot(paused ? 'busy' : 'live', paused ? 'Picture paused' : 'Live'); }
         else if (activeView === 'v-cam' && this.liveState === 'connecting') { setDot('busy', 'Connecting'); }
         else { setDot('busy', 'In use by another viewer'); }
       } else {
@@ -638,7 +653,7 @@ var cam = {
       return;
     }
     if (activeView === 'v-cam') {
-      if (this.liveState === 'streaming') { setDot('live', 'Live'); }
+      if (this.liveState === 'streaming') { setDot(paused ? 'busy' : 'live', paused ? 'Picture paused' : 'Live'); }
       else if (this.liveState === 'failed') { setDot('offline', 'Offline'); }
       else { setDot('busy', 'Connecting'); }
       return;
@@ -693,6 +708,36 @@ function pollState() {
     }
   );
 }
+
+/* A frozen MJPEG picture raises no event, so ask how old the newest frame is
+   while one is on screen. Only pollState decides about offline: failures here
+   are ignored. */
+var ageAsked = false;
+function pollFrameAge() {
+  if (document.hidden) { return; }
+  if (activeView !== 'v-cam' || cam.liveState !== 'streaming' || cam.ops.length) {
+    if (cam.frameAge) { cam.frameAge = 0; cam.syncStatus(); }
+    return;
+  }
+  if (ageAsked) { return; }
+  ageAsked = true;
+  var src = liveEl.getAttribute('src');
+  getJSON('dev/list', 5000).then(
+    function (cams) {
+      if (src !== liveEl.getAttribute('src')) { return; }
+      var found = Array.isArray(cams) ? cams.find(function (c) { return c.uid === UID; }) : null;
+      /* The stream is over: keep the last age and let pollState reopen it. */
+      if (found && found.busy !== 'live') {
+        return cam.streamMisses ? null : pollState();
+      }
+      cam.frameSrc = src;
+      cam.frameAge = (found && found.frame_age) || 0;
+      cam.syncStatus();
+    }
+  ).catch(function () {}).then(function () { ageAsked = false; });
+}
+setInterval(pollFrameAge, 1000);
+document.addEventListener('visibilitychange', pollFrameAge);
 
 liveEl.addEventListener('load', function () {
   if (!liveEl.getAttribute('src')) { return; }
