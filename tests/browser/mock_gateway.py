@@ -64,6 +64,8 @@ def reset():
     ]
     log.clear()
     CONF.clear()
+    # A stalled live stream stays open and sends nothing. noage: an older gateway.
+    S.update(stall=False, noage=False, framed=time.time())
 
 
 reset()
@@ -181,6 +183,9 @@ class Q(BaseHTTPRequestHandler):
                 S["shots"][d["add"]] = "p1"
             if d.get("end"):
                 S["end"] = S.get("end", 0) + 1
+            for k in ("stall", "noage"):
+                if k in d:
+                    S[k] = d[k]
             if d.get("clear"):
                 log.clear()
                 CONF.clear()
@@ -216,10 +221,12 @@ class Q(BaseHTTPRequestHandler):
         if r == "/":
             return self.out(200, open(PAGE, "rb").read(), "text/html; charset=utf-8")
         if r == "/dev/list":
+            age = round(time.time() - S["framed"], 1) if S["live"] else None
             return self.out(
                 200,
                 [
                     {
+                        **({} if S["noage"] else {"frame_age": age}),
                         "uid": "ap-camera",
                         "host": "192.168.169.1",
                         "port": 6123,
@@ -237,6 +244,7 @@ class Q(BaseHTTPRequestHandler):
                 return self.out(503, "camera busy", "text/plain")
             S["live"] += 1
             mine = S.get("end", 0)
+            S["framed"] = time.time()
             self.close_connection = True
             try:
                 self.send_response(200)
@@ -246,6 +254,10 @@ class Q(BaseHTTPRequestHandler):
                 self.end_headers()
                 b = M("empty.jpg")
                 while not self.gone() and S.get("end", 0) == mine:
+                    if S["stall"]:
+                        time.sleep(0.1)
+                        continue
+                    S["framed"] = time.time()
                     self.wfile.write(
                         b"--jpgboundary\r\nContent-type: image/jpeg\r\nContent-length: %d\r\n\r\n"
                         % len(b)

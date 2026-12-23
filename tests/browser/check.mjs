@@ -247,6 +247,96 @@ const G = {
     );
     await s.shot('recordings-loaded');
   },
+  async stall(s, ok) {
+    const dot = () => s.ev(`$('dot').textContent`);
+    const live = () => s.until(`$('dot').textContent=='Live'&&!vis($('stall'))`, 8000);
+    const paused = () => s.until(`$('dot').textContent=='Picture paused'&&vis($('stall'))`, 4500);
+    const clean = () => s.ev(`!vis($('stall'))&&$('dot').textContent!='Picture paused'`);
+    const asked = async (p) => (await s.ctl()).log.filter((x) => x.p.endsWith(p)).length;
+    // No background pollState, so only this group's own calls can count towards offline.
+    await s.cmd('Page.addScriptToEvaluateOnNewDocument', {
+      source: 'const every=setInterval;window.setInterval=(f,ms)=>ms==10000?0:every(f,ms)',
+    });
+    await s.open();
+    ok('Live while the picture plays', (await live()) && (await asked('/live')) == 1);
+    await s.ctl({ stall: true });
+    ok('a stall says Picture paused within 4 s', await paused());
+    ok(
+      'the frozen picture stays, with no banner, overlay or announcement',
+      await s.ev(
+        `vis($('live'))&&$('live').naturalWidth>0&&!vis($('error'))&&!vis($('toast'))&&!vis($('live-state'))&&$('dot').dataset.state=='busy'&&!$('stall').closest('[aria-live],[role=status],[role=alert]')`,
+      ),
+    );
+    ok(
+      'the caption counts the pause',
+      await s.until(`/^Picture paused for [3-9] s\\. Waiting for the camera\\.$/.test($('stall').textContent)`),
+    );
+    ok(
+      'the caption is a top corner, inside the picture, clear of the pad',
+      await s.ev(
+        `(([c,f,p])=>c.left>=f.left&&c.right<=f.right&&c.top>=f.top&&c.bottom<f.top+f.height/3&&(c.right<p.left||c.bottom<p.top))(['stall','live','pad'].map(i=>$(i).getBoundingClientRect()))`,
+      ),
+    );
+    await s.shot('stall');
+    await s.ctl({ stall: false });
+    ok('frames resume: Live, caption gone, same stream', (await live()) && (await asked('/live')) == 1);
+
+    await s.ctl({ stall: true });
+    await paused();
+    await s.ev(`q('[data-v=v-rpi]').click()`);
+    ok('leaving Live during a stall drops the caption', await clean());
+    await s.ctl({ stall: false });
+    await s.ev(`q('[data-v=v-cam]').click()`);
+    ok('and Live works on return', (await live()) && (await s.ev(`$('live').naturalWidth>0`)));
+
+    await s.ctl({ stall: true });
+    await paused();
+    await s.ev(`$('record').click()`);
+    ok('recording during a stall drops the caption', (await clean()) && (await s.ev(`vis($('countdown'))`)));
+    await s.ctl({ stall: false });
+    ok('and the clip is recorded, then Live', (await live()) && !(await s.ev(`vis($('error'))`)));
+
+    await s.ctl({ stall: true });
+    await paused();
+    // A look at another tab must not turn a paused picture back into Live.
+    await s.ev(
+      `(window.said=[],new MutationObserver(()=>said.push($('dot').textContent)).observe($('dot'),{childList:true}),1)`,
+    );
+    const hide = (h) =>
+      s.ev(
+        `(Object.defineProperty(document,'hidden',{configurable:true,get:()=>${h}}),document.dispatchEvent(new Event('visibilitychange')),1)`,
+      );
+    await hide(true);
+    await W(1200);
+    await s.ctl({ end: 1, clear: 1 });
+    await W(400);
+    await hide(false);
+    ok('an ended stream is reopened soon', await s.until(`cam.liveState=='connecting'`, 4000));
+    const said = await s.ev(`said`);
+    ok('and never says Live before that, got ' + [...new Set(said)], said.length > 0 && !said.includes('Live'));
+    await s.ctl({ stall: false });
+    ok('Live is back with frames', (await live()) && (await s.ctl()).live == 1);
+
+    await s.ctl({ slow: { '/dev/list': 2.5 }, clear: 1 });
+    await W(4600);
+    const at = (await s.ctl()).log.filter((x) => x.p.endsWith('/dev/list')).map((x) => x.t);
+    ok('a slow status reply is not asked twice at once', at.length > 1 && at.every((t, i) => !i || t - at[i - 1] > 2400));
+
+    await s.ctl({ slow: {}, noage: true, stall: true, clear: 1 });
+    await W(3500);
+    ok('a gateway without frame_age stays Live', (await dot()) == 'Live' && (await clean()));
+
+    await s.ctl({ noage: false, stall: false });
+    await live();
+    await s.ctl({ fail: { '/dev/list': 503 }, clear: 1 });
+    await s.ev(`pollState().then(()=>1)`);
+    await W(3300);
+    ok(
+      'failed age checks do not count towards offline',
+      (await asked('/dev/list')) >= 3 &&
+        (await s.ev(`cam.pollFailures==1&&vis($('live'))&&$('dot').textContent=='Live'`)),
+    );
+  },
   async recovery(s, ok) {
     const live = () => s.until(`$('live').naturalWidth>0&&$('dot').textContent=='Live'`, 8000);
     await s.open();

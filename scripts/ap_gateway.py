@@ -60,6 +60,7 @@ DEFAULT_SETTINGS = {
     "alert_cooldown_sec": 300.0,
     "snap_retention_days": 7.0,
     "ptz_step_ms": 200,
+    "camera_keepalive": False,
 }
 
 
@@ -132,6 +133,8 @@ def _load_settings():
     except (TypeError, ValueError):
         ps = out["ptz_step_ms"]
     out["ptz_step_ms"] = min(max(int(round(ps)), 80), 1000)
+    ka = data.get("camera_keepalive", out["camera_keepalive"])
+    out["camera_keepalive"] = isinstance(ka, int) and ka == 1
     return out
 
 
@@ -238,6 +241,14 @@ def _validate_settings(data):
         if not 80.0 <= ps <= 1000.0:
             return None, "ptz_step_ms must be 80..1000"
         cleaned["ptz_step_ms"] = int(round(ps))
+    if "camera_keepalive" in data:
+        en = data["camera_keepalive"]
+        if isinstance(en, bool):
+            cleaned["camera_keepalive"] = en
+        elif en in (0, 1):
+            cleaned["camera_keepalive"] = bool(en)
+        else:
+            return None, "camera_keepalive must be true/false"
     return cleaned, None
 
 
@@ -300,6 +311,9 @@ _AUDIO_WRITE_TIMEOUT = 2.0
 # A viewer that reads nothing for this long loses the camera.
 _LIVE_WRITE_TIMEOUT = 15.0
 _AUDIO_WAIT_TIMEOUT = 0.25
+_FIRST_FRAME_TIMEOUT = 6.0
+# Longest measured stall is 10.3 s; a reconnect costs about 10 s.
+_STALL_TIMEOUT = 12.0
 
 
 def _send_pkt(sock, data) -> None:
@@ -942,7 +956,9 @@ def _record_clip(seconds: float, tag: str | None = None):
         _open_video(sock)
         deadline = t0 + seconds + 10.0
         end = t0 + seconds
-        for img in _iter_jpegs(sock, lambda: _time.monotonic() >= end):
+        # Ends on time mid-stall, but still waits for a first frame.
+        for img in _iter_jpegs(
+                sock, lambda: bool(frames) and _time.monotonic() >= end):
             frames.append(img)
             if _time.monotonic() >= deadline:
                 break
@@ -1290,6 +1306,19 @@ def _resync_request(sock, data, match, tries=30):
     raise TimeoutError("no matching response after drain")
 
 
+def _set_keepalive(raw):
+    """Probe every second. Best effort: SO_KEEPALIVE is already on."""
+    import socket as _socket
+
+    try:
+        # 30 probes: the default 9 would kill it before _STALL_TIMEOUT.
+        for name, value in (("TCP_KEEPIDLE", 1), ("TCP_KEEPINTVL", 1),
+                            ("TCP_KEEPCNT", 30)):
+            raw.setsockopt(_socket.IPPROTO_TCP, getattr(_socket, name), value)
+    except (AttributeError, OSError) as exc:
+        log("ap-gateway").warn("camera keepalive not set (%s)", exc)
+
+
 def _open_cam(host, port, attempts=2):
     """Handshake with drain-resync: tolerates PCM backlog (see #11)."""
     import time as _time
@@ -1305,6 +1334,8 @@ def _open_cam(host, port, attempts=2):
         sock = netcl_tcp(host, port)
         try:
             sock.open()
+            if _load_settings()["camera_keepalive"]:
+                _set_keepalive(sock._socket)
             sock._socket.settimeout(4)
             now = camera_unix_timer()
             _resync_request(
@@ -1361,11 +1392,19 @@ def _open_video(sock):
 
 
 def _close_cam(sock):
+    import socket as _socket
+
     from prot_ap import prot_ap
 
     try:
         _send_pkt(sock, prot_ap(content={"code": 0,
                                          "devTarget": "deadbeef"}).req())
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        # close() alone leaves TCP open while the reader is blocked in recv,
+        # and the camera keeps the old session.
+        sock._socket.shutdown(_socket.SHUT_RDWR)
     except Exception:  # noqa: BLE001
         pass
     try:
@@ -1375,7 +1414,10 @@ def _close_cam(sock):
 
 
 def _iter_jpegs(sock, stop, confirm_interval=0.1):
-    """Yield complete JPEG frames until stop() is true.
+    """Yield complete JPEG frames until stop() is true or the video stops.
+
+    It stops when no first frame arrives within _FIRST_FRAME_TIMEOUT, no
+    later one within _STALL_TIMEOUT, or the connection is over.
 
     Reads raw packets (keeps pkg_ids) and sends P2P_UDP_CMD_RETRANSMISSION_CONFIRM
     (605) every confirm_interval seconds: without it the camera stops pushing
@@ -1390,20 +1432,31 @@ def _iter_jpegs(sock, stop, confirm_interval=0.1):
     buf, sync = bytearray(), False
     out: "queue.Queue[bytes]" = queue.Queue(maxsize=8)
     stop_flag = threading.Event()
+    reader_done = threading.Event()
 
     def reader():
         global _latest_img, _latest_ts
         nonlocal buf, sync
         pending = []
         last_confirm = _time.monotonic()
-        sock._socket.settimeout(5)
+        # Not below the give-up: a recv timeout drops a half-read packet and
+        # the connection could not resume. The give-up clock starts after the
+        # viewer took the last frame, which can take _LIVE_WRITE_TIMEOUT.
+        sock._socket.settimeout(_STALL_TIMEOUT + _LIVE_WRITE_TIMEOUT)
         with _audio_lock:
             del _audio_chunks[:]
         while not stop_flag.is_set():
             try:
                 raw = sock.recv()
-            except Exception:  # noqa: BLE001 - heartbeat skip: counts as alive
+            except OSError as exc:
+                # Timeouts and the heartbeat IOError carry no errno.
+                if isinstance(exc, ConnectionError) or exc.errno is not None:
+                    return
                 continue
+            except Exception:  # noqa: BLE001
+                continue
+            if not raw:
+                return
             now = _time.monotonic()
             if now - last_confirm >= confirm_interval:
                 payload = bytearray()
@@ -1458,16 +1511,47 @@ def _iter_jpegs(sock, stop, confirm_interval=0.1):
                 else:
                     buf.extend(data)
 
-    th = threading.Thread(target=reader, daemon=True)
+    def run_reader():
+        try:
+            reader()
+        finally:
+            reader_done.set()
+
+    th = threading.Thread(target=run_reader, daemon=True)
     th.start()
     try:
+        since, limit, streaming = _time.monotonic(), _FIRST_FRAME_TIMEOUT, False
         while not stop():
+            left = since + limit - _time.monotonic()
             try:
-                yield out.get(timeout=6)
+                frame = out.get(timeout=min(max(left, 0.0), 0.25))
             except queue.Empty:
-                return
+                if reader_done.is_set() and out.empty():
+                    return
+                waited = _time.monotonic() - since
+                if waited >= limit:
+                    if streaming and not stop():
+                        log("ap-gateway").warn(
+                            "%s video stalled: no frame for %.1f s",
+                            _cam_holder["what"], waited)
+                    return
+                continue
+            yield frame
+            # Restarted after the yield: the consumer's time is not a stall.
+            since, limit, streaming = _time.monotonic(), _STALL_TIMEOUT, True
     finally:
         stop_flag.set()
+
+
+def _fresh_frame():
+    """Latest live frame, None when older than LATEST_MAX_AGE."""
+    import time as _time
+
+    with _latest_lock:
+        if _latest_img is not None \
+                and _time.monotonic() - _latest_ts < LATEST_MAX_AGE:
+            return _latest_img
+    return None
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1507,11 +1591,16 @@ class Handler(BaseHTTPRequestHandler):
             import time as _time
 
             busy = _cam_holder["what"]
+            with _latest_lock:
+                frame_age = (round(_time.monotonic() - _latest_ts, 1)
+                             if busy == "live" and _latest_img is not None
+                             else None)
             body = json.dumps(
                 [{"uid": UID, "host": CAMERA[0], "port": CAMERA[1],
                   "busy": busy,
                   "busy_secs": round(_time.monotonic() - _cam_holder["since"])
                   if busy else 0,
+                  "frame_age": frame_age,
                   "version": os.environ.get("GATEWAY_VERSION") or "unknown"}]
             ).encode()
             self._send(200, "application/json", len(body),
@@ -2045,18 +2134,30 @@ class Handler(BaseHTTPRequestHandler):
         from urllib.parse import urlparse, parse_qs
 
         save = parse_qs(urlparse(self.path).query).get("save", ["0"])[0] == "1"
-        with _latest_lock:
-            img = (_latest_img
-                   if _latest_img is not None
-                   and _time.monotonic() - _latest_ts < LATEST_MAX_AGE
-                   else None)
+        img = _fresh_frame()
         if img is not None:
             return self._serve_snapshot(img, save)
         if not _cam_acquire("snapshot"):
-            self._send(503, "text/plain", 11,
-                       [("Connection", "close")])
-            self.wfile.write(b"camera busy")
-            return
+            # A live viewer may only be stalled: wait for its next frame.
+            end = _time.monotonic() + (
+                _STALL_TIMEOUT if _cam_holder["what"] == "live" else 0.0)
+            while True:
+                if _time.monotonic() >= end:
+                    self._send(503, "text/plain", 11,
+                               [("Connection", "close")])
+                    self.wfile.write(b"camera busy")
+                    return
+                if _conn_closed(self.connection):
+                    self.close_connection = True
+                    return
+                _time.sleep(0.1)
+                img = _fresh_frame()
+                if img is not None:
+                    return self._serve_snapshot(img, save)
+                if _cam_acquire("snapshot"):
+                    break
+                if _cam_holder["what"] not in ("live", None):
+                    end = 0.0
         gwlog = log("ap-gateway")
         max_retries = 3
         delay = 2.0
@@ -2168,7 +2269,10 @@ class Handler(BaseHTTPRequestHandler):
                     headers_sent = True
                 client_gone = False
                 try:
-                    for img in _iter_jpegs(sock, lambda: self.wfile.closed):
+                    # A stalled stream writes nothing, so ask the socket.
+                    for img in _iter_jpegs(
+                            sock, lambda: self.wfile.closed
+                            or _conn_closed(self.connection)):
                         retries = 0
                         delay = 2.0
                         try:
@@ -2189,7 +2293,8 @@ class Handler(BaseHTTPRequestHandler):
                         _close_cam(sock)
                         _live_register(None)
                         sock = None
-                if client_gone or self.wfile.closed:
+                if client_gone or self.wfile.closed \
+                        or _conn_closed(self.connection):
                     break
                 retries += 1
                 if retries > max_retries:

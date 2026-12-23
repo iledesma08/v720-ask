@@ -111,6 +111,7 @@ Persisted to `snapshots/settings.json`.
 | `alert_cooldown_sec` | 30–3600 | 300 | Min gap between alerts |
 | `night_ir_mode` | off/on | off | IR LED, manual |
 | `ptz_step_ms` | 80–1000 | 200 | Milliseconds per D-pad move step |
+| `camera_keepalive` | true/false | false | Experimental: 1 s TCP keepalive on the camera connection |
 
 ## API cheatsheet
 
