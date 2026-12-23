@@ -1254,11 +1254,18 @@ def _ptz_packet(direction: int) -> bytes:
 
 
 def _ptz_repeat(sock, direction: int, ms: int) -> None:
-    """Repeat 212 sends every 80 ms for `ms` (app drive behavior)."""
+    """Repeat 212 sends every 80 ms for `ms` (app drive behavior).
+
+    Direction 0 is not a move: each send runs the calibration routine, so
+    it goes out once whatever `ms` says.
+    """
     import time as _time
 
-    end = _time.monotonic() + ms / 1000.0
     pkt = _ptz_packet(direction)
+    if direction == 0:
+        _send_pkt(sock, pkt)
+        return
+    end = _time.monotonic() + ms / 1000.0
     while True:
         _send_pkt(sock, pkt)
         remaining = end - _time.monotonic()
@@ -1865,7 +1872,7 @@ class Handler(BaseHTTPRequestHandler):
             _time.sleep(min(0.2, end - now))
 
     def _ptz(self, query) -> None:
-        """Move the mount: ?dir=0..4 (0 stop/calibrate) &ms=80..2000.
+        """Move the mount: ?dir=0..4 (0 calibrates once) &ms=80..2000.
 
         Rides the active live socket when a viewer holds it (control and
         media share one TCP, STA precedent); else a dedicated connection.

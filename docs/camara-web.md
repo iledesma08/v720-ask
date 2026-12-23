@@ -73,7 +73,8 @@ the live feed, and open settings. Settings open as a side panel.
 ![Settings side panel open next to the Live feed, with Automatic capture, Camera and Telegram alerts sections](images/settings.png)
 
 Tap or hold a movement pad button to move the camera. Arrow keys also move
-the camera when the pad has focus. Sound shares the live session. It works
+the camera when the pad has focus. The middle button runs the camera's
+calibration routine once; it does not return to a saved position. Sound shares the live session. It works
 only while the live feed runs, and it is off until you turn it on. If the
 gateway ends the feed, the page notices within about 12 seconds and
 reconnects. If the camera itself drops out, the gateway retries first, and

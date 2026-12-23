@@ -125,7 +125,7 @@ Base `http://<pi>:8090`. Recordings auto-refresh; all JSON except media.
 - `GET /dev/shots/<name>` (+ `/thumb`) — file download
 - `DELETE /dev/shots/<name>` — delete a file
 - `GET/POST /dev/settings` — runtime config JSON
-- `POST /dev/ap-camera/ptz?dir=N&ms=M` — D-pad move
+- `POST /dev/ap-camera/ptz?dir=N&ms=M` — D-pad move; `dir=0` calibrates once
 - `POST /dev/ap-camera/ir?on=0|1` — IR LED
 - `POST /dev/alerts/test` — Telegram test photo (never changes settings)
 - `GET /dev/sd/dates`, `/dev/sd/files`, `POST /dev/sd/download` — SD card

@@ -408,7 +408,7 @@ const G = {
     await s.click('#pad [data-dir="0"]');
     await W(300);
     n = await ptz();
-    ok('center once at 80 ms', n.length == 1 && n[0].q.ms == '80' && n[0].q.dir == '0');
+    ok('calibrate sent once', n.length == 1 && n[0].q.ms == '80' && n[0].q.dir == '0');
     await s.ctl({ clear: 1 });
     await s.ev(`($('pad').querySelector('[data-dir="3"]').focus(),1)`);
     await s.key('Enter');
