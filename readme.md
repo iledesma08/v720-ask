@@ -200,6 +200,9 @@ follow-up, not part of this setup.
 - **No live sound**: sound needs an active live feed. Press Reload live, then
   turn sound on. If the page says audio needs live, the live feed is not
   running.
+- **Video freezes for seconds and comes back**: usually a weak Wi-Fi link
+  (`iw dev wlan0 link` near -65 dBm or worse). If neither end can move, see
+  [`docs/usb-wifi-adapter.md`](docs/usb-wifi-adapter.md).
 - **Live cut wedges control**: the gateway drains and resyncs automatically;
   a manual camera reset is the last resort.
 - **Telegram silent**: check the token/chat in `docker/telegram.env`
