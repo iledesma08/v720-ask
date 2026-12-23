@@ -296,6 +296,8 @@ _live_sock = None
 _live_gen = 0
 _live_sock_lock = threading.Lock()
 _AUDIO_WRITE_TIMEOUT = 2.0
+# A viewer that reads nothing for this long loses the camera.
+_LIVE_WRITE_TIMEOUT = 15.0
 _AUDIO_WAIT_TIMEOUT = 0.25
 
 
@@ -1854,7 +1856,7 @@ class Handler(BaseHTTPRequestHandler):
 
         end = _time.monotonic() + delay
         while True:
-            if self.wfile.closed:
+            if self.wfile.closed or _conn_closed(self.connection):
                 return True
             now = _time.monotonic()
             if now >= end:
@@ -2099,6 +2101,7 @@ class Handler(BaseHTTPRequestHandler):
                        [("Connection", "close")])
             self.wfile.write(b"camera busy")
             return
+        self.connection.settimeout(_LIVE_WRITE_TIMEOUT)
         gwlog = log("ap-gateway")
         max_retries = 5
         delay = 2.0
@@ -2127,12 +2130,11 @@ class Handler(BaseHTTPRequestHandler):
                                 self._send(502, "text/plain", len(msg),
                                            [("Connection", "close")])
                                 self.wfile.write(msg)
-                            except (BrokenPipeError, ConnectionResetError):
+                            except (OSError, ValueError):
                                 pass
-                        else:
-                            gwlog.warn("live: giving up after %d retries",
-                                       max_retries)
-                            break
+                        gwlog.warn("live: giving up after %d retries",
+                                   max_retries)
+                        break
                     if self._sleep_or_gone(delay):
                         break
                     delay = min(delay * 2, max_delay)
@@ -2164,7 +2166,8 @@ class Handler(BaseHTTPRequestHandler):
                                 f"Content-length: {len(img)}\r\n\r\n".encode())
                             self.wfile.write(img)
                             self.wfile.write(b"\r\n")
-                        except (BrokenPipeError, ConnectionResetError):
+                        except (BrokenPipeError, ConnectionResetError,
+                                TimeoutError):
                             client_gone = True
                             break
                 except Exception as exc:  # noqa: BLE001 - stream died: retry
