@@ -3,11 +3,13 @@ FROM python:3.13-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
+# Packages before code: a code change then reuses this layer instead of
+# storing another copy of numpy and opencv.
+COPY requirements-min.txt ./
+RUN pip install --no-cache-dir -r requirements-min.txt
 COPY src/ ./src/
 COPY scripts/ ./scripts/
 COPY static/ ./static/
-COPY requirements-min.txt ./
-RUN pip install --no-cache-dir -r requirements-min.txt
 
 ENV PYTHONPATH=/app/src
 # Which code this image runs; see "Deploy" in readme.md.
