@@ -732,6 +732,7 @@ class V720ApGetFileTests(unittest.TestCase):
         raw = _FakeRawSocket([
             _pk(cmd_udp.P2P_UDP_CMD_JSON, b'{"code":407,"status":200}'),
             _pk(cmd_udp.P2P_UDP_CMD_AVI, b"data", pkg_id=1),
+            _pk(cmd_udp.P2P_UDP_CMD_AVI, b"held", pkg_id=2),
             socket.timeout("slice"),
         ])
 

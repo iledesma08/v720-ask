@@ -595,7 +595,7 @@ def _list_shots(day: str | None = None) -> list:
     except OSError:
         return out
     for name in sorted(names, reverse=True):
-        m = re.fullmatch(r"([A-Za-z0-9-]+)-(\d{8})-(\d{6})((?:-\d+|-part|-face|-manual|-auto)*)\.(jpg|mp4|avi)",
+        m = re.fullmatch(r"([A-Za-z0-9-]+)-(\d{8})-(\d{6})((?:-\d+|-part|-gaps|-face|-manual|-auto)*)\.(jpg|mp4|avi)",
                           name)
         if not m:
             continue
@@ -1872,27 +1872,33 @@ class Handler(BaseHTTPRequestHandler):
             want = info.get("fileSize", -1)
             info_data, data = cam.get_file(date, hours, minute) or (None, None)
             status = getattr(cam, "last_file_status", None)
-            if data is None:
-                return ("error", "empty transfer", 0, want)
-            if len(data) == 0:
-                return ("short", 0, want, status)
             base = f"{UID}-sd-{date:08d}-{hours:02d}{minute:02d}00"
+            size = len(data or b"")
+            lost = getattr(cam, "last_file_lost", 0)  # filled with zeros
+            got = size - lost
             if want and want > 0:
-                incomplete = len(data) < want
-                if not incomplete and status is not None and status != "end_411":
-                    log("ap-gateway").warn(
-                        "sd: %s reached %d/%d bytes without 411 (status=%s)",
-                        base, len(data), want, status,
-                    )
+                incomplete = size < want
+                missing = lost + max(0, want - size)
             else:
                 incomplete = status is not None and status != "end_411"
+                missing = lost
+            note = log("ap-gateway")
+            whole = size and not missing and status in (None, "end_411")
+            (note.info if whole else note.warn)(
+                "sd: %s ended with %s, received %d of %s bytes, %d missing",
+                base, status, got, want if want and want > 0 else "unknown",
+                missing)
+            if data is None:
+                return ("error", "empty transfer", 0, want)
+            if got <= 0:
+                return ("short", 0, want, status)
             if incomplete:
-                if len(data) < 262144:
+                if got < 262144:
                     # Too short to be useful: report, don't keep a stub.
-                    return ("short", len(data), want, status)
+                    return ("short", got, want, status)
                 name = base + "-part.avi"  # firmware wall ~1MB, keep prefix
             else:
-                name = base + ".avi"
+                name = base + ("-gaps.avi" if lost else ".avi")
             path = os.path.join(SNAP_DIR, name)
             os.makedirs(SNAP_DIR, exist_ok=True)
             with open(path, "wb") as fh:
@@ -1903,7 +1909,8 @@ class Handler(BaseHTTPRequestHandler):
                     os.unlink(path)  # gallery keeps the playable mp4 only
                 except OSError:
                     pass
-            return {"file": mp4 or name, "bytes": len(data), "mp4": mp4}
+            return {"file": mp4 or name, "bytes": size, "mp4": mp4,
+                    "missing": missing}
 
         res = _sd_call(_fetch)
         if res is None:

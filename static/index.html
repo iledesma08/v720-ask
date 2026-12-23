@@ -1566,18 +1566,24 @@ var videoObserver = typeof IntersectionObserver !== 'undefined'
 
 function isFromSd(s) { return s.kind === 'file' || (s.name && s.name.indexOf('-sd-') !== -1); }
 function shotLabel(s) {
-  if (isFromSd(s)) { return 'From SD'; }
+  if (isFromSd(s)) {
+    if (s.name.indexOf('-part') !== -1) { return 'From SD, cut short'; }
+    return s.name.indexOf('-gaps') !== -1 ? 'From SD, gaps' : 'From SD';
+  }
   if (s.face) { return s.kind === 'video' ? 'Face clip' : 'Face'; }
   if (s.kind === 'video') { return s.src === 'auto' ? 'Auto clip' : 'Clip'; }
   return s.src === 'auto' ? 'Auto photo' : 'Photo';
 }
 function gallerySig(shots) { return (shots || []).map(function (s) { return s.name + ':' + (s.bytes || 0); }).join('|'); }
+function savedSdText(name) { return name.indexOf('-gaps') !== -1 ? 'Saved with gaps' : 'Saved to Pi'; }
 function rebuildSavedSdKeys() {
   savedSdKeys = {};
   allPiShots.forEach(function (s) {
     if (!s.name || s.name.indexOf('-part') !== -1) { return; }
     var m = /-sd-(\d{8})-(\d{4})/.exec(s.name);
-    if (m) { savedSdKeys[m[1] + '-' + m[2]] = true; }
+    if (!m) { return; }
+    var key = m[1] + '-' + m[2];
+    if (savedSdKeys[key] !== 'Saved to Pi') { savedSdKeys[key] = savedSdText(s.name); }
   });
 }
 function refreshAllPiShots() {
@@ -2100,7 +2106,7 @@ function renderSdFiles(dateStr, files) {
 
     if (savedSdKeys[key]) {
       row.classList.add('done');
-      var done = document.createElement('span'); done.textContent = 'Saved to Pi';
+      var done = document.createElement('span'); done.textContent = savedSdKeys[key];
       row.appendChild(done);
     } else {
       var btn = document.createElement('button');
@@ -2123,17 +2129,19 @@ function renderSdFiles(dateStr, files) {
           .then(function (jj) {
             var fname = (jj && jj.file) || '';
             if (fname && fname.indexOf('-part') === -1) {
-              savedSdKeys[key] = true;
+              savedSdKeys[key] = savedSdText(fname);
               if (row.isConnected) {
                 row.classList.add('done');
-                var saved = document.createElement('span'); saved.textContent = 'Saved to Pi';
+                var saved = document.createElement('span'); saved.textContent = savedSdKeys[key];
                 btn.replaceWith(saved);
               }
             } else {
               delete btn.dataset.saving;
               if (row.isConnected) { btn.innerHTML = '<svg class="i"><use href="#ic-dl"/></svg>Save to Pi'; }
             }
-            showToast('Saved ' + (fname || (hh + ':' + mm)) + ' to Pi');
+            var flaw = fname.indexOf('-part') !== -1 ? ', cut short' : fname.indexOf('-gaps') !== -1 ? ' with gaps' : '';
+            if (flaw && jj.missing > 0) { flaw += ', ' + Math.ceil(jj.missing / 1024) + ' KB missing'; }
+            showToast('Saved ' + (fname || (hh + ':' + mm)) + ' to Pi' + flaw);
             refreshAllPiShots();
             fetchShots();
           })
