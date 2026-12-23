@@ -147,5 +147,22 @@ class PtzHandlerDurationTest(unittest.TestCase):
         self.assertEqual(body["ms"], 350)
 
 
+class PtzRepeatTest(unittest.TestCase):
+    def _sends(self, direction, ms):
+        with patch.object(ag, "_send_pkt") as send:
+            ag._ptz_repeat(object(), direction, ms)
+        return send.call_count
+
+    def test_calibration_is_sent_once(self):
+        for ms in (80, 200, 2000):
+            with self.subTest(ms=ms):
+                self.assertEqual(self._sends(0, ms), 1)
+
+    def test_movement_repeats_for_the_step(self):
+        for direction in (1, 2, 3, 4):
+            with self.subTest(direction=direction):
+                self.assertGreater(self._sends(direction, 200), 1)
+
+
 if __name__ == "__main__":
     unittest.main()
