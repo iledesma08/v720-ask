@@ -445,6 +445,66 @@ const G = {
     ok('coming back resumes live', (await s.until(`cam.liveState=='streaming'`)) && (await n()) == 1);
     ok('no camera conflicts', !(await s.ctl()).conflicts.length);
   },
+  async noise(s, ok) {
+    await s.open();
+    await s.until(`$('live').naturalWidth>0`);
+    ok('noise filter on by default', await s.ev(`liveAudio.reduceNoise&&$('cfg-noise').checked`));
+    // 6 s of rumble, 10 Hz ticks and hiss; a "voice" of 4 syllables a second in the last 2 s.
+    const m = await s.ev(`(() => {
+      let seed = 1;
+      const rnd = () => ((seed = (seed * 16807) % 2147483647) / 2147483647) * 2 - 1;
+      const n = 48000, noise = new Float32Array(n), voice = new Float32Array(n);
+      for (let i = 0; i < n; i++) {
+        noise[i] = 0.03 * Math.sin(2 * Math.PI * 90 * i / 8000) + 0.01 * rnd() + (i % 819 < 60 ? 0.05 * Math.sin(2 * Math.PI * 150 * i / 8000) : 0);
+        if (i >= 32000) for (const h of [500, 1000, 1500, 2500]) voice[i] += 0.04 * Math.sin(2 * Math.PI * h * i / 8000) * Math.max(0, Math.sin(2 * Math.PI * 4 * i / 8000));
+      }
+      const go = (x, sizes) => {
+        const f = noiseReducer(), out = [];
+        for (let k = 0, j = 0; k < n; j++) { const z = sizes[j % sizes.length]; for (const v of f(x.subarray(k, k + z))) out.push(v); k += z; }
+        return out;
+      };
+      const rms = (x, a, b) => Math.sqrt(x.slice(a, b).reduce((t, v) => t + v * v, 0) / (b - a));
+      const db = (a, b) => 20 * Math.log10(a / b);
+      const mix = noise.map((v, i) => v + voice[i]);
+      const a = go(mix, [480]), b = go(mix, [37, 1, 960, 500]);
+      return {
+        noise: db(rms(a, 16000, 31000), rms(mix, 16000, 31000)),
+        voice: db(rms(a, 32500, 47500), rms(voice, 32500, 47500)),
+        finite: a.every(Number.isFinite),
+        same: a.length === b.length && a.every((v, i) => v === b[i]),
+        late: n - a.length,
+        silence: go(new Float32Array(n), [480]).every((v) => v === 0),
+      };
+    })()`);
+    ok(`noise at least 15 dB lower (${m.noise.toFixed(1)} dB)`, m.noise < -15);
+    ok(`voice stays within 3 dB (${m.voice.toFixed(1)} dB)`, Math.abs(m.voice) < 3);
+    ok('packet sizes do not change the result', m.finite && m.same && m.late < 256);
+    ok('silence stays silent', m.silence);
+
+    const heard = (on) => `(() => {
+      const keep = [liveAudio.ctx, liveAudio._scheduleSlice];
+      let peak = 0, count = 0;
+      liveAudio.ctx = { currentTime: 0, sampleRate: 8000 };
+      liveAudio._scheduleSlice = (x) => { count += x.length; for (const v of x) peak = Math.max(peak, Math.abs(v)); };
+      const pcm = new Int16Array(480);
+      for (let k = 0; k < 40; k++) { for (let i = 0; i < 480; i++) pcm[i] = 8000 * Math.sin(2 * Math.PI * 100 * (k * 480 + i) / 8000); if (k === 20) peak = 0; liveAudio._push(new Uint8Array(pcm.buffer)); }
+      [liveAudio.ctx, liveAudio._scheduleSlice] = keep;
+      return [peak, count];
+    })()`;
+    const [low] = await s.ev(heard());
+    await s.ev(`$('cfg-toggle').click()`);
+    await s.until(`vis($('cfg-noise'))`);
+    await s.shot('noise');
+    await s.click('#cfg-noise');
+    const [full, count] = await s.ev(heard());
+    ok(`switch changes the sound at once (${low.toFixed(3)} to ${full.toFixed(3)})`, low < 0.02 && full > 0.2 && count === 19200);
+    ok('switch sends nothing to the gateway', !(await s.ctl()).log.some((x) => x.m === 'POST' && x.p === '/dev/settings'));
+    await s.open();
+    ok('off is remembered', await s.ev(`!liveAudio.reduceNoise&&!$('cfg-noise').checked`));
+    await s.ev(`($('cfg-noise').click(),1)`);
+    await s.open();
+    ok('on is remembered', await s.ev(`liveAudio.reduceNoise&&$('cfg-noise').checked`));
+  },
   async retry(s, ok) {
     await s.ctl({ fail: { '/live': 503 } });
     await s.open();
@@ -1099,6 +1159,8 @@ const G = {
         `$('audio-toggle').getAttribute('aria-pressed')==='false' && typeof liveAudio==='object' && !liveAudio.isOn()`,
       ),
     );
+    // The checks below play steady tones, which the noise filter is meant to turn down.
+    await s.ev(`liveAudio.setReduceNoise(false)`);
 
     // Install a recording AudioContext wrapper (real-time clock) for end-to-end HTTP tone test.
     await s.ctl({ audio_tone: 3000, clear: 1 });

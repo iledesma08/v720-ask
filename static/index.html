@@ -336,6 +336,9 @@ dialog#viewer::backdrop { background: rgb(0 0 0 / 82%); }
         <div class="row"><label for="cfg-night">Night vision</label><select id="cfg-night" disabled><option value="off">Off</option><option value="on">Automatic</option></select></div>
         <div class="row"><label for="cfg-ptzstep">Move step</label><span class="u"><input type="number" id="cfg-ptzstep" min="80" max="1000" step="10" disabled>ms</span></div>
 
+        <h3>Live sound</h3>
+        <div class="row"><label for="cfg-noise">Reduce noise<small>On this device, applies at once</small></label><input type="checkbox" class="sw" id="cfg-noise"></div>
+
         <h3>Telegram alerts</h3>
         <div class="row"><label for="cfg-tg">Send a photo on motion</label><input type="checkbox" class="sw" id="cfg-tg" disabled></div>
         <div class="row">
@@ -796,6 +799,112 @@ function reloadLiveAction() {
 $('reload-live').onclick = reloadLiveAction;
 $('live-retry-btn').onclick = reloadLiveAction;
 
+/* Noise filter for the camera's 8 kHz sound. Two steps:
+   - A 300 Hz high-pass (6th order Butterworth): most of the rumble and the
+     ticking of the camera's own Wi-Fi radio are below it.
+   - 256-sample overlapping spectra. The quietest level of each band in the last
+     2 s is taken as noise, and bands that hold little more than that are
+     turned down by up to 14 dB.
+   Returns process(samples), which keeps state between calls and gives back
+   whole blocks of 128 samples, 16 to 32 ms late. */
+function noiseReducer() {
+  var N = 256, H = 128, K = H + 1, RATE = 8000;
+  var FLOOR = Math.pow(10, -14 / 20), OVER = 3.2, SLOTS = 8, SLOT_FRAMES = 16;
+  var i, k;
+  var win = new Float64Array(N), cos = new Float64Array(H), sin = new Float64Array(H), rev = new Uint8Array(N);
+  for (i = 0; i < N; i++) {
+    win[i] = Math.sin(Math.PI * i / N);
+    for (k = 0; k < 8; k++) { if (i & (1 << k)) { rev[i] |= 128 >> k; } }
+  }
+  for (i = 0; i < H; i++) { cos[i] = Math.cos(2 * Math.PI * i / N); sin[i] = Math.sin(2 * Math.PI * i / N); }
+
+  var w = 2 * Math.PI * 300 / RATE;
+  var highPass = [0.5176, 0.7071, 1.9319].map(function (q) {
+    var a = Math.sin(w) / (2 * q), c = Math.cos(w), n = 1 + a;
+    return { b: (1 + c) / 2 / n, a1: -2 * c / n, a2: (1 - a) / n, x1: 0, x2: 0, y1: 0, y2: 0 };
+  });
+  function rumble(x) {
+    for (var j = 0; j < 3; j++) {
+      var f = highPass[j], y = f.b * (x - 2 * f.x1 + f.x2) - f.a1 * f.y1 - f.a2 * f.y2;
+      f.x2 = f.x1; f.x1 = x; f.y2 = f.y1; f.y1 = y;
+      x = y;
+    }
+    return x;
+  }
+
+  function fft(re, im) {
+    var a, b, len, half, step, t, u, tr, ti;
+    for (a = 0; a < N; a++) {
+      b = rev[a];
+      if (b > a) { t = re[a]; re[a] = re[b]; re[b] = t; t = im[a]; im[a] = im[b]; im[b] = t; }
+    }
+    for (len = 2; len <= N; len *= 2) {
+      half = len / 2; step = N / len;
+      for (a = 0; a < N; a += len) {
+        for (b = 0; b < half; b++) {
+          t = a + b; u = t + half;
+          tr = re[u] * cos[b * step] + im[u] * sin[b * step];
+          ti = im[u] * cos[b * step] - re[u] * sin[b * step];
+          re[u] = re[t] - tr; im[u] = im[t] - ti;
+          re[t] += tr; im[t] += ti;
+        }
+      }
+    }
+  }
+
+  var frame = new Float64Array(N), filled = H, tail = new Float64Array(H);
+  var re = new Float64Array(N), im = new Float64Array(N);
+  var level = new Float64Array(K), before = new Float64Array(K), lows = [], frames = 0;
+
+  function block(out, at) {
+    var n, g, p, j, quiet, over, prior;
+    for (n = 0; n < N; n++) { re[n] = frame[n] * win[n]; im[n] = 0; }
+    fft(re, im);
+    /* Frame 0 is half empty, so it says nothing about the noise. */
+    var first = frames === 1;
+    if (frames++ % SLOT_FRAMES === 0) {
+      lows.push(new Float64Array(K).fill(Infinity));
+      if (lows.length > SLOTS) { lows.shift(); }
+    }
+    var low = lows[lows.length - 1];
+    for (n = 0; n < K; n++) {
+      p = re[n] * re[n] + im[n] * im[n];
+      if (frames > 1) {
+        level[n] = first ? p : 0.8 * level[n] + 0.2 * p;
+        if (level[n] < low[n]) { low[n] = level[n]; }
+      }
+      quiet = Infinity;
+      for (j = 0; j < lows.length; j++) { if (lows[j][n] < quiet) { quiet = lows[j][n]; } }
+      over = p / (quiet * OVER + 1e-12);
+      prior = 0.96 * before[n] + 0.04 * Math.max(over - 1, 0);
+      g = Math.max(prior / (1 + prior), FLOOR);
+      before[n] = g * g * over;
+      re[n] *= g; im[n] *= g;
+      if (n && n < H) { re[N - n] = re[n]; im[N - n] = -im[n]; }
+    }
+    for (n = 0; n < N; n++) { im[n] = -im[n]; }
+    fft(re, im);
+    for (n = 0; n < H; n++) {
+      out[at + n] = tail[n] + re[n] * win[n] / N;
+      tail[n] = re[n + H] * win[n + H] / N;
+    }
+  }
+
+  return function (samples) {
+    var out = new Float32Array(Math.floor((filled - H + samples.length) / H) * H), at = 0;
+    for (var n = 0; n < samples.length; n++) {
+      frame[filled++] = rumble(samples[n]);
+      if (filled === N) {
+        block(out, at);
+        at += H;
+        frame.copyWithin(0, H);
+        filled = H;
+      }
+    }
+    return out;
+  };
+}
+
 /* Single owner for live audio playback (8 kHz s16le mono over WebAudio).
    Uses a 220 ms prime-once jitter cushion with a 500 ms hard lag cap, <= 60 ms
    scheduling units, and a continuous 24-tap Blackman-windowed polyphase sinc
@@ -825,6 +934,8 @@ var liveAudio = {
   rsPos: 12,
   rsTable: null,
   rsTableRate: 0,
+  reduceNoise: true,
+  denoise: null,
 
   isOn: function () { return this.on; },
 
@@ -834,6 +945,11 @@ var liveAudio = {
     if (on) { this._clearSources(); }
     this.nextTime = 0;
     this._resetResampler();
+  },
+
+  setReduceNoise: function (on) {
+    this.reduceNoise = on;
+    this.denoise = null;
   },
 
   toggle: function () {
@@ -858,6 +974,7 @@ var liveAudio = {
     this.nextTime = 0;
     this.carryByte = null;
     this.headerLeft = 44;
+    this.denoise = null;
     this._resetResampler();
     this.on = true;
     this._syncUI();
@@ -1047,6 +1164,12 @@ var liveAudio = {
       v = bytes[i * 2] | (bytes[i * 2 + 1] << 8);
       samples[i] = (v >= 32768 ? v - 65536 : v) / 32768;
     }
+    if (this.reduceNoise) {
+      this.denoise = this.denoise || noiseReducer();
+      samples = this.denoise(samples);
+      n8k = samples.length;
+      if (!n8k) { return; }
+    }
     var now = this.ctx.currentTime;
     var lead = (this.nextTime > now + this.MIN_LEAD_SEC) ? (this.nextTime - now) : this.CUSHION_SEC;
     var keep = Math.round(0.24 * this.SOURCE_RATE);
@@ -1085,6 +1208,15 @@ var liveAudio = {
 };
 function stopAudio() { liveAudio.stop(); }
 audioBtn.onclick = function () { liveAudio.toggle(); };
+
+/* Kept in this browser, not on the gateway: it only changes what is heard here. */
+var NOISE_KEY = 'cam-reduce-noise';
+try { liveAudio.setReduceNoise(localStorage.getItem(NOISE_KEY) !== 'off'); } catch (e) {}
+$('cfg-noise').checked = liveAudio.reduceNoise;
+$('cfg-noise').onchange = function () {
+  liveAudio.setReduceNoise(this.checked);
+  try { localStorage.setItem(NOISE_KEY, this.checked ? 'on' : 'off'); } catch (e) {}
+};
 
 /* Talk back: hold a button, send the microphone to the camera. */
 var talkBtn = $('talk'), talkPill = $('talk-pill'), talkSr = $('talk-sr');
