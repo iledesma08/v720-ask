@@ -888,12 +888,16 @@ const G = {
     await W(900);
     const b = (await s.ctl()).log.filter((x) => x.p.endsWith('/ptz')).length;
     ok(`stops without pointer capture (${a},${b})`, a == b && a >= 1);
-    await s.ctl({ clear: 1 });
+    // Timed in the page: arrival times at the server also include delivery delays.
+    await s.ev(
+      `(window.__sent=[],window.__f=fetch,window.fetch=(u,o)=>{if(/\\/ptz\\?/.test(u))__sent.push(performance.now());return __f(u,o)},1)`,
+    );
     await s.click('#pad [data-dir="1"]');
     await s.click('#pad [data-dir="2"]');
     await W(1200);
-    const l = (await s.ctl()).log.filter((x) => x.p.endsWith('/ptz'));
-    ok('quick opposite taps do not overlap', l.length == 2 && l[1].t - l[0].t >= 195);
+    const l = await s.ev(`(window.fetch=__f,__sent)`),
+      gap = Math.round(l[1] - l[0]);
+    ok(`quick opposite taps do not overlap (${l.length} moves, ${gap} ms apart)`, l.length == 2 && gap >= 195);
     await s.ctl({ clear: 1 });
     await s.ev(`(q('#pad [data-dir="3"]').click(),1)`);
     await W(700);
