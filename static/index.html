@@ -338,6 +338,7 @@ dialog#viewer::backdrop { background: rgb(0 0 0 / 82%); }
 
         <h3>Live sound</h3>
         <div class="row"><label for="cfg-noise">Reduce noise<small>On this device, applies at once</small></label><input type="checkbox" class="sw" id="cfg-noise"></div>
+        <div class="row"><label for="cfg-talkvol">Talk volume<small>On this device, your voice on the camera's speaker</small></label><select id="cfg-talkvol"><option value="1">Full</option><option value="0.5">Half</option><option value="0.25">Low</option><option value="0.12">Very low</option></select></div>
 
         <h3>Telegram alerts</h3>
         <div class="row"><label for="cfg-tg">Send a photo on motion</label><input type="checkbox" class="sw" id="cfg-tg" disabled></div>
@@ -1345,6 +1346,8 @@ var talk = {
   MIN_HOLD_MS: 250,
   FETCH_TIMEOUT_MS: 3000,
   UNMUTE_DELAY_MS: 500,
+  VOLUME_KEY: 'cam-talk-volume',
+  volume: 1,
   DROP_STOP_MS: 1000,
 
   state: 'idle',
@@ -1450,6 +1453,10 @@ var talk = {
       self.nodes[self.nodes.length - 1].connect(f);
       self.nodes.push(f);
     });
+    var level = ctx.createGain();
+    level.gain.value = this.volume;
+    this.nodes[this.nodes.length - 1].connect(level);
+    this.nodes.push(level);
     this.chunk = new Int16Array(this.CHUNK_SAMPLES);
     this.filled = 0;
     var upload = talkUpload('t' + Date.now().toString(36) + '-' + sess, this.upload && this.upload.done, this, function (text) {
@@ -1826,6 +1833,15 @@ talkBtn.addEventListener('blur', function () { talk.stop('blur'); });
 window.addEventListener('blur', function () { talk.stop('blur'); });
 document.addEventListener('visibilitychange', function () { if (document.hidden) { talk.stop('hidden'); } });
 talk.sync();
+/* Kept in this browser, like the noise switch: microphones differ. */
+var talkVolume = $('cfg-talkvol');
+try { talkVolume.value = localStorage.getItem(talk.VOLUME_KEY) || '1'; } catch (e) {}
+if (talkVolume.selectedIndex < 0) { talkVolume.value = '1'; }
+talk.volume = Number(talkVolume.value);
+talkVolume.onchange = function () {
+  talk.volume = Number(this.value);
+  try { localStorage.setItem(talk.VOLUME_KEY, this.value); } catch (e) {}
+};
 /* The back/forward cache would keep the stream open; pageshow takes it back. */
 window.addEventListener('pagehide', function () { cam.parked = true; cam.releaseLive(false); });
 window.addEventListener('pageshow', function () { cam.watchHidden(); });
