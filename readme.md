@@ -12,6 +12,9 @@ snapshots over `192.168.169.1:6123`.
   H.264 clips, and live sound (`scripts/ap_gateway.py` on LAN port `8090`).
   Sound is off until you turn it on. It shares the live session, so it needs
   no second camera connection.
+- **Hold-to-talk**: hold the microphone button on the Live tab to speak
+  through the camera's speaker over the active live session (requires HTTPS
+  or localhost; see [`docs/npm-cam-route.md`](docs/npm-cam-route.md)).
 - **Event capture** (facewatch): motion gate + YuNet face detection, saving
   **shots** (best-of-burst) or recording **clips** per event, or off.
   Trigger on motion, faces, or both, all tunable live from the page.
@@ -120,6 +123,7 @@ Base `http://<pi>:8090`. Recordings auto-refresh; all JSON except media.
 - `GET /dev/list` — camera presence and the running `version` (also the docker healthcheck; public)
 - `GET /dev/ap-camera/live` — MJPEG stream (single viewer; a second viewer gets `503 camera busy`)
 - `GET /dev/ap-camera/audio-live` — live sound as WAV (s16le, 8 kHz mono) from the active live session; `409 {"error":"no-live"}` when nobody watches live
+- `POST /dev/ap-camera/talk` — hold-to-talk audio over the active live session: `Content-Type: application/octet-stream`, 8 kHz mono s16le PCM up to 1 s per chunk; requires an active live session and a single talker, 60 s cap; the gateway encodes G.711 A-law (640 B packets, cmd 4)
 - `GET /dev/ap-camera/snapshot?save=1` — JPEG, optionally stored
 - `POST /dev/ap-camera/clip?seconds=10` — manual 3–60s H.264 recording
 - `GET /dev/shots[?day=YYYYMMDD]` — saved recordings list
@@ -200,6 +204,11 @@ follow-up, not part of this setup.
 - **No live sound**: sound needs an active live feed. Press Reload live, then
   turn sound on. If the page says audio needs live, the live feed is not
   running.
+- **Hold-to-talk unavailable / microphone blocked**: browsers only allow the
+  microphone on a secure page (`https://` or `http://localhost`), so plain
+  `http://<cam-domain>` blocks talking while live view and sound still work.
+  Open the HTTPS address (or `http://localhost:8090/` via SSH tunnel) instead;
+  see [`docs/npm-cam-route.md`](docs/npm-cam-route.md).
 - **Video freezes for seconds and comes back**: usually a weak Wi-Fi link
   (`iw dev wlan0 link` near -65 dBm or worse). If neither end can move, see
   [`docs/usb-wifi-adapter.md`](docs/usb-wifi-adapter.md).

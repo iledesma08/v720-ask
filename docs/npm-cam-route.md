@@ -60,6 +60,63 @@ Paths end up fused same-origin, e.g.:
 - `http://<cam-domain>/dev/ap-camera/live`
 - `http://<cam-domain>/dev/ap-camera/snapshot`
 
+## 3. HTTPS for talk-back (microphone access)
+
+Live view, live sound and PTZ work over plain `http://<cam-domain>/`, but
+hold-to-talk needs the browser microphone API
+(`navigator.mediaDevices.getUserMedia`). Browsers only expose that API in a
+Secure Context: an `https://` page, or `http://localhost`. On plain
+`http://<cam-domain>` the microphone button stays visible, but talking is
+unavailable and the page explains why. Use one of the routes below to talk.
+
+| Option | Setup effort | Phones | Trade-offs |
+|---|---|---|---|
+| **Tailscale HTTPS (`tailscale serve`) — recommended** | Low: enable HTTPS in the Tailscale admin console, run one `tailscale serve` command on the Pi, install Tailscale on each device | Yes | Tailnet-only and no NPM changes, but connecting devices must join the tailnet; the machine/tailnet name appears in public certificate transparency logs; connects directly to `:8090`, bypassing the NPM Access List (tailnet membership replaces it) |
+| Own domain + Let's Encrypt DNS-01 in NPM + AdGuard rewrite | High: need your own domain, DNS API token for the DNS-01 challenge, a second NPM Proxy Host and an AdGuard DNS rewrite | Yes, nothing to install | Works LAN-wide for anyone who can resolve the name via AdGuard, and keeps the NPM Access List; most setup, and the domain appears in public certificate logs |
+| Private CA in NPM | Medium-high: create a private CA, load it in NPM, trust it on each device | Yes, with extra steps | No public certificate logs, but every device must trust the CA (on iPhone this takes a second trust step); a leaked CA key could impersonate any site to devices that trust it |
+| SSH tunnel to localhost | Low: one command on a desktop each time | No (desktop only) | Instant fallback with no certificate or proxy changes; only works from a computer that can SSH to the Pi |
+| Self-signed certificate (avoid) | Low to set up in NPM | Unreliable | Browsers warn on every visit and may not allow the microphone after a warning is bypassed; avoid |
+
+### Recommended: Tailscale HTTPS (`tailscale serve`)
+
+1. On the Pi, check the existing serve entries:
+   `tailscale serve status` — look for an `https://<tailnet-host>:8449`
+   entry forwarding to `http://127.0.0.1:8090`, tailnet-only.
+2. If it is not set up yet, enable Tailscale HTTPS in the Tailscale admin
+   console, then on the Pi run:
+   `tailscale serve --bg --https=8449 http://127.0.0.1:8090`.
+   **Never use `tailscale funnel`**: the gateway has no built-in login, so
+   `funnel` would expose the camera page and API to the public internet.
+   Note that Tailscale HTTPS publishes the machine/tailnet name in public
+   certificate transparency logs.
+3. On each PC or phone that needs to talk, join the same tailnet, turn
+   Tailscale on, and open `https://<tailnet-host>:8449/`. Bookmark it.
+   Hold the mic button once and accept the browser permission prompt, then
+   hold it again to talk.
+4. Security trade-off: this route connects directly to `:8090` and bypasses
+   the NPM Access List from §2; tailnet membership replaces that password.
+
+### Desktop-only instant fallback (SSH tunnel)
+
+On a PC, run `ssh -L 8090:127.0.0.1:8090 <user>@<pi-lan-ip>`, then open
+`http://localhost:8090/`. `localhost` is a Secure Context, so the
+microphone works with no certificate setup. This is desktop-only.
+
+### LAN-wide alternative (without Tailscale): own domain + Let's Encrypt
+
+For users without Tailscale who still need to talk from any LAN device:
+
+1. Use a domain you own (public certificate authorities cannot issue
+   certificates for `.lan` names).
+2. In NPM, add a Let's Encrypt certificate using the DNS-01 challenge with
+   your DNS provider's token.
+3. Add a second Proxy Host, e.g. `camera.<your-domain>`, forwarding to
+   `<pi-lan-ip>:8090`, with the same Access List as §2 and the same
+   Advanced settings (`proxy_buffering off;` and `proxy_read_timeout 960s;`).
+   Keep the existing `<cam-domain>` host as it is.
+4. In AdGuard, add a DNS rewrite of `camera.<your-domain>` to `<pi-lan-ip>`,
+   as in §0, then open `https://camera.<your-domain>/` to talk.
+
 ## Notes
 
 - Direct fallback (no NPM): `http://<pi-lan-ip>:8090/dev/ap-camera/live`
