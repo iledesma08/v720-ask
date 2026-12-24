@@ -1105,6 +1105,17 @@ const G = {
     await s.until(`$('live').naturalWidth>0`);
     await W(300);
     await s.shot('phone-live');
+    // A short screen (browser bars showing): the page scrolls, the picture must not cover the buttons.
+    for (const [w, hgt] of [[360, 560], [360, 644], [412, 700]]) {
+      await s.cmd('Emulation.setDeviceMetricsOverride', { width: w, height: hgt, deviceScaleFactor: 2, mobile: true });
+      await W(200);
+      const g = await s.ev(`(() => { const r = (e) => q(e).getBoundingClientRect(), f = r('.frame'), t = r('.tools'), p = r('#pad'), v = q('#v-cam');
+        v.scrollTop = 1e5; const last = r('#pad').bottom, nav = r('#tabs').top; v.scrollTop = 0;
+        return { tools: t.top - f.bottom, pad: p.top - t.bottom, end: nav - last }; })()`);
+      ok(`${w}x${hgt}: picture, buttons and pad do not overlap (${Math.round(g.tools)}, ${Math.round(g.pad)}, ${Math.round(g.end)} px)`, g.tools >= 8 && g.pad >= 8 && g.end >= 8);
+    }
+    await s.shot('phone-short');
+    await s.cmd('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 2, mobile: true });
     const wide = async (v) =>
       ok(
         'no sideways scroll: ' + v,
