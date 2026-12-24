@@ -150,6 +150,20 @@ class _QuietHandler(ag.Handler):
         pass
 
 
+class CameraSocketTest(unittest.TestCase):
+    def test_small_packets_are_not_held_back(self):
+        import socket
+
+        from netcl_tcp import netcl_tcp
+
+        with socket.create_server(("127.0.0.1", 0)) as server:
+            cam = netcl_tcp(*server.getsockname())
+            cam.open()
+            self.addCleanup(cam.close)
+            self.assertTrue(cam._socket.getsockopt(socket.IPPROTO_TCP,
+                                                   socket.TCP_NODELAY))
+
+
 class _TalkServer(unittest.TestCase):
     """The real handler and _Talk, with fake time and a fake live socket."""
 

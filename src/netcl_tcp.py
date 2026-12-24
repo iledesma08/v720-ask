@@ -43,6 +43,9 @@ class netcl_tcp(netcl):
         self._socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self._socket.settimeout(30)
         self._socket.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        # As the vendor app does. Otherwise small packets wait for the camera to
+        # confirm the previous one, and talk audio arrives late and in bunches.
+        self._socket.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self._socket.connect((self._host, self._port))
         self.info('Connected')
 

@@ -201,7 +201,7 @@ dialog#viewer::backdrop { background: rgb(0 0 0 / 82%); }
   #tabs svg { display: block; width: 20px; height: 20px; }
   main { padding-bottom: calc(56px + env(safe-area-inset-bottom)); }
   #v-cam.view { overflow-y: auto; }
-  .stage { padding: 0 0 24px; gap: 16px; container-type: inline-size; grid-template-columns: 100%; grid-template-rows: auto auto auto; }
+  .stage { align-self: flex-start; padding: 0 0 24px; gap: 16px; container-type: inline-size; grid-template-columns: 100%; grid-template-rows: repeat(3, max-content); }
   .frame { width: 100%; border-radius: 0; }
   .tools { width: 100%; padding: 0 16px; flex-wrap: wrap; }
   .tools .btn:not(.icon) { flex: 1; }
