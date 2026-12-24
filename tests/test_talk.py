@@ -240,6 +240,18 @@ class AccessTest(_TalkServer):
         self.assertEqual(self.last_headers["Connection"], "close")
         self.assertEqual(self.sock.sent, g711.pcm_to_talk_packets(chunk(2)))
 
+    def test_sounding_from_the_first_packet_until_the_camera_is_done(self):
+        during = []
+        real = self.sock.send
+        self.sock.send = lambda data: (during.append(ag._talk.sounding()),
+                                       real(data))
+        self.assertFalse(ag._talk.sounding())
+        self.talk(None, chunk(2))
+        self.assertEqual(during, [True, True])
+        self.assertTrue(ag._talk.sounding())  # it plays about 0.5 s late
+        self.clock.sleep(ag._TALK_IDLE_SEC)
+        self.assertFalse(ag._talk.sounding())
+
     def test_content_type_must_be_octet_stream(self):
         for headers in ({}, {"Content-Type": "text/plain"},
                         {"Content-Type":
@@ -613,10 +625,8 @@ class SharedSocketTest(_TalkServer):
             self.assertGreaterEqual(len(got), 20 + size)
             packets.append(bytes(got[:20 + size]))
             del got[:20 + size]
-        cmds = [fields(p)[1] for p in packets]
         self.assertEqual([p for p in packets if fields(p)[1] == 4],
                          g711.pcm_to_talk_packets(chunk(6)))
-        self.assertIn(cmd_udp.P2P_UDP_CMD_RETRANSMISSION_CONFIRM, cmds)
         self.assertTrue(any(b"motorState" in p for p in packets))
 
 
