@@ -67,6 +67,19 @@ DEFAULT_SETTINGS = {
 }
 
 
+def _number(raw) -> float:
+    """float(raw), or TypeError/ValueError for booleans, NaN and infinity."""
+    if isinstance(raw, bool):
+        raise TypeError("boolean")
+    try:
+        value = float(raw)
+    except OverflowError as exc:
+        raise ValueError("too large") from exc
+    if not math.isfinite(value):
+        raise ValueError("not finite")
+    return value
+
+
 def _load_settings():
     """Merged runtime settings; defaults when missing/corrupt."""
     try:
@@ -80,13 +93,13 @@ def _load_settings():
     en = data.get("facewatch_enabled", out["facewatch_enabled"])
     out["facewatch_enabled"] = bool(en) if isinstance(en, (bool, int)) else True
     try:
-        iv = float(data.get("facewatch_interval_sec",
-                            out["facewatch_interval_sec"]))
+        iv = _number(data.get("facewatch_interval_sec",
+                              out["facewatch_interval_sec"]))
     except (TypeError, ValueError):
         iv = out["facewatch_interval_sec"]
     out["facewatch_interval_sec"] = min(max(iv, 2.0), 300.0)
     try:
-        th = float(data.get("motion_thresh", out["motion_thresh"]))
+        th = _number(data.get("motion_thresh", out["motion_thresh"]))
     except (TypeError, ValueError):
         th = out["motion_thresh"]
     out["motion_thresh"] = min(max(th, 1.0), 100.0)
@@ -99,12 +112,12 @@ def _load_settings():
     out["capture_trigger"] = trig if trig in ("motion", "faces", "both") \
         else "both"
     try:
-        cs = float(data.get("clip_sec", out["clip_sec"]))
+        cs = _number(data.get("clip_sec", out["clip_sec"]))
     except (TypeError, ValueError):
         cs = out["clip_sec"]
     out["clip_sec"] = min(max(cs, 3.0), 60.0)
     try:
-        cd = float(data.get("clip_cooldown_sec", out["clip_cooldown_sec"]))
+        cd = _number(data.get("clip_cooldown_sec", out["clip_cooldown_sec"]))
     except (TypeError, ValueError):
         cd = out["clip_cooldown_sec"]
     out["clip_cooldown_sec"] = min(max(cd, 5.0), 300.0)
@@ -112,27 +125,23 @@ def _load_settings():
     out["telegram_enabled"] = bool(tg) if isinstance(tg, (bool, int)) else False
     for key in ("alert_start_hour", "alert_end_hour"):
         try:
-            hh = int(data.get(key, out[key]))
+            hh = int(_number(data.get(key, out[key])))
         except (TypeError, ValueError):
             hh = out[key]
         out[key] = min(max(hh, 0), 23)
     try:
-        ac = float(data.get("alert_cooldown_sec", out["alert_cooldown_sec"]))
+        ac = _number(data.get("alert_cooldown_sec", out["alert_cooldown_sec"]))
     except (TypeError, ValueError):
         ac = out["alert_cooldown_sec"]
     out["alert_cooldown_sec"] = min(max(ac, 30.0), 3600.0)
     try:
-        rd = float(data.get("snap_retention_days", out["snap_retention_days"]))
+        rd = _number(data.get("snap_retention_days", out["snap_retention_days"]))
     except (TypeError, ValueError):
         rd = out["snap_retention_days"]
     out["snap_retention_days"] = min(max(rd, 0.0), 365.0)
     raw_ps = data.get("ptz_step_ms", out["ptz_step_ms"])
     try:
-        if isinstance(raw_ps, bool):
-            raise TypeError("bool")
-        ps = float(raw_ps)
-        if not math.isfinite(ps):
-            raise ValueError("non-finite")
+        ps = _number(raw_ps)
     except (TypeError, ValueError):
         ps = out["ptz_step_ms"]
     out["ptz_step_ms"] = min(max(int(round(ps)), 80), 1000)
@@ -156,7 +165,7 @@ def _validate_settings(data):
             return None, "facewatch_enabled must be true/false"
     if "facewatch_interval_sec" in data:
         try:
-            iv = float(data["facewatch_interval_sec"])
+            iv = _number(data["facewatch_interval_sec"])
         except (TypeError, ValueError):
             return None, "facewatch_interval_sec must be a number"
         if not 2.0 <= iv <= 300.0:
@@ -164,7 +173,7 @@ def _validate_settings(data):
         cleaned["facewatch_interval_sec"] = iv
     if "motion_thresh" in data:
         try:
-            th = float(data["motion_thresh"])
+            th = _number(data["motion_thresh"])
         except (TypeError, ValueError):
             return None, "motion_thresh must be a number"
         if not 1.0 <= th <= 100.0:
@@ -184,7 +193,7 @@ def _validate_settings(data):
         cleaned["capture_trigger"] = data["capture_trigger"]
     if "clip_sec" in data:
         try:
-            cs = float(data["clip_sec"])
+            cs = _number(data["clip_sec"])
         except (TypeError, ValueError):
             return None, "clip_sec must be a number"
         if not 3.0 <= cs <= 60.0:
@@ -192,7 +201,7 @@ def _validate_settings(data):
         cleaned["clip_sec"] = cs
     if "clip_cooldown_sec" in data:
         try:
-            cd = float(data["clip_cooldown_sec"])
+            cd = _number(data["clip_cooldown_sec"])
         except (TypeError, ValueError):
             return None, "clip_cooldown_sec must be a number"
         if not 5.0 <= cd <= 300.0:
@@ -209,7 +218,7 @@ def _validate_settings(data):
     for key in ("alert_start_hour", "alert_end_hour"):
         if key in data:
             try:
-                hh = int(data[key])
+                hh = int(_number(data[key]))
             except (TypeError, ValueError):
                 return None, f"{key} must be an integer"
             if not 0 <= hh <= 23:
@@ -217,7 +226,7 @@ def _validate_settings(data):
             cleaned[key] = hh
     if "alert_cooldown_sec" in data:
         try:
-            ac = float(data["alert_cooldown_sec"])
+            ac = _number(data["alert_cooldown_sec"])
         except (TypeError, ValueError):
             return None, "alert_cooldown_sec must be a number"
         if not 30.0 <= ac <= 3600.0:
@@ -225,7 +234,7 @@ def _validate_settings(data):
         cleaned["alert_cooldown_sec"] = ac
     if "snap_retention_days" in data:
         try:
-            rd = float(data["snap_retention_days"])
+            rd = _number(data["snap_retention_days"])
         except (TypeError, ValueError):
             return None, "snap_retention_days must be a number"
         if not 0.0 <= rd <= 365.0:
@@ -233,13 +242,9 @@ def _validate_settings(data):
         cleaned["snap_retention_days"] = rd
     if "ptz_step_ms" in data:
         raw_ps = data["ptz_step_ms"]
-        if isinstance(raw_ps, bool):
-            return None, "ptz_step_ms must be a number"
         try:
-            ps = float(raw_ps)
+            ps = _number(raw_ps)
         except (TypeError, ValueError):
-            return None, "ptz_step_ms must be a number"
-        if not math.isfinite(ps):
             return None, "ptz_step_ms must be a number"
         if not 80.0 <= ps <= 1000.0:
             return None, "ptz_step_ms must be 80..1000"
@@ -586,6 +591,15 @@ def _shot_name_ok(name: str) -> bool:
 
     return re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*\.(jpg|mp4|avi)",
                         name or "") is not None
+
+
+def _free_name(stem: str, ext: str) -> str:
+    """stem + ext, with -2, -3... before ext while the name is taken."""
+    name, n = stem + ext, 1
+    while os.path.exists(os.path.join(SNAP_DIR, name)):
+        n += 1
+        name = f"{stem}-{n}{ext}"
+    return name
 
 
 def _list_shots(day: str | None = None) -> list:
@@ -978,13 +992,8 @@ def _record_clip(seconds: float, tag: str | None = None):
     os.makedirs(SNAP_DIR, exist_ok=True)
     stamp = cordoba_now().strftime("%Y%m%d-%H%M%S")
     infix = f"-{tag}" if tag in ("auto", "auto-face") else ""
-    name = f"{UID}-{stamp}{infix}.mp4"
+    name = _free_name(f"{UID}-{stamp}{infix}", ".mp4")
     path = os.path.join(SNAP_DIR, name)
-    n = 1
-    while os.path.exists(path):
-        n += 1
-        name = f"{UID}-{stamp}-{n}.mp4"
-        path = os.path.join(SNAP_DIR, name)
     tmp = os.path.join(SNAP_DIR, ".part-" + name)  # keep .mp4 suffix
     elapsed = _time.monotonic() - t0
     fps = min(max(len(dec) / max(elapsed, 0.1), 1.0), 15.0)
@@ -1234,13 +1243,8 @@ def _save_snapshot(img: bytes, src: str | None = None) -> str:
     os.makedirs(SNAP_DIR, exist_ok=True)
     stamp = cordoba_now().strftime("%Y%m%d-%H%M%S")
     infix = f"-{src}" if src in ("manual", "auto") else ""
-    name = f"{UID}-{stamp}{infix}.jpg"
+    name = _free_name(f"{UID}-{stamp}{infix}", ".jpg")
     path = os.path.join(SNAP_DIR, name)
-    n = 1
-    while os.path.exists(path):
-        n += 1
-        name = f"{UID}-{stamp}-{n}.jpg"
-        path = os.path.join(SNAP_DIR, name)
     with open(path, "wb") as fh:
         fh.write(img)
     return name
