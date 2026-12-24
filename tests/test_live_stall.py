@@ -286,6 +286,36 @@ class StallTest(_Case):
         self.assertLess(time.monotonic() - start, 1.5)
         self.assertEqual(self.logs.having("video stalled"), [])
 
+    def test_no_confirms_while_the_camera_plays_a_talk(self):
+        talking = threading.Event()
+        self.patch(ag._talk, "sounding", talking.is_set)
+        cam = self.camera(lambda conn: conn.stream("a", every=0.01))
+        confirms = []
+        answer = cam._answer
+
+        def spy(conn, pkt):
+            if pkt.cmd == cmd_udp.P2P_UDP_CMD_RETRANSMISSION_CONFIRM:
+                confirms.append(len(pkt.payload) // 4)
+            answer(conn, pkt)
+
+        cam._answer = spy
+        self.serve()
+        viewer = self.viewer()
+
+        def confirms_in(seconds):
+            before, end = len(confirms), time.monotonic() + seconds
+            while time.monotonic() < end:
+                self.assertTrue(viewer.frame())  # the video never stops
+            return len(confirms) - before
+
+        self.assertGreater(confirms_in(0.6), 1)
+        talking.set()
+        confirms_in(0.2)  # one may be on its way
+        self.assertEqual(confirms_in(0.6), 0)
+        talking.clear()
+        self.assertGreater(confirms_in(0.6), 1)
+        self.assertLess(max(confirms), 50)  # no pile-up from the talk
+
     def test_stall_inside_a_header_or_a_packet_keeps_the_framing(self):
         def script(conn):
             conn.frame("a;")

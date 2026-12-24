@@ -1428,9 +1428,10 @@ def _iter_jpegs(sock, stop, confirm_interval=0.1):
     later one within _STALL_TIMEOUT, or the connection is over.
 
     Reads raw packets (keeps pkg_ids) and sends P2P_UDP_CMD_RETRANSMISSION_CONFIRM
-    (605) every confirm_interval seconds: without it the camera stops pushing
-    after ~4s (stall probe: 111 pkts then silence). Same contract as the STA
-    data channel (fake_server.md section 9), but over the AP TCP connection.
+    (605) every confirm_interval seconds, except while the camera plays a talk.
+    An early stall probe went silent after 111 packets without them, but firmware
+    202509111709 streamed for 62 s with none. Same contract as the STA data
+    channel (fake_server.md section 9), but over the AP TCP connection.
     """
     import time as _time
 
@@ -1466,7 +1467,13 @@ def _iter_jpegs(sock, stop, confirm_interval=0.1):
             if not raw:
                 return
             now = _time.monotonic()
-            if now - last_confirm >= confirm_interval:
+            if _talk.sounding():
+                # The camera's speaker cuts out at every 605, and the video
+                # does not need them: 62 s without one kept streaming. The ids
+                # are dropped, or one oversized 605 would follow the talk.
+                pending.clear()
+                last_confirm = now
+            elif now - last_confirm >= confirm_interval:
                 payload = bytearray()
                 for pid in pending:
                     payload.extend(int.to_bytes(pid, 4, "little"))
@@ -1633,6 +1640,16 @@ class _Talk:
         self._in_flight = False
         self._end_requested = False
         self._cooldown_until = 0.0
+        self._last_audio = float("-inf")
+
+    def sounding(self) -> bool:
+        """Is the camera playing a talk, or was it a moment ago?
+
+        It plays about half a second late. Lock-free: the video reader asks
+        on every packet.
+        """
+        return self._in_flight \
+            or self._clock() - self._last_audio < _TALK_IDLE_SEC
 
     def play(self, talk_id, pcm: bytes, gone, end: bool = False) -> dict:
         """Send `pcm` to the camera in real time; returns once it is sent.
@@ -1670,8 +1687,8 @@ class _Talk:
                 finished = end or run.id is None
         finally:
             with self._lock:
+                run.last_seen = self._last_audio = self._clock()
                 self._in_flight = False
-                run.last_seen = self._clock()
                 run.next_due = next_due
                 run.sent += sent
                 run.dropped += dropped
