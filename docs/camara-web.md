@@ -94,6 +94,11 @@ fan or rain, also get quieter. Turn it off to hear everything the camera
 sends. The choice applies at once and is kept on that device; recordings are
 not filtered.
 
+Talk volume, in the same place, sets how loud your voice is sent to the
+camera. Its small speaker distorts easily: if you sound harsh, try a lower
+level. It applies from the next time you hold the microphone button and is
+kept on that device.
+
 Hold the microphone button (or hold Space/Enter when it has focus) while
 live video is running to talk through the camera's speaker over the existing
 live session. Live sound mutes locally while you talk and resumes shortly

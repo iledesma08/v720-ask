@@ -1790,6 +1790,33 @@ const G = {
     ok('nothing is sent after release', await quiet());
     ok('release announces the stop', await s.ev(`/Stopped/.test($('talk-sr').textContent)&&!vis($('error'))`));
 
+    // Talk volume: chosen in Settings, used from the next hold, kept on the device.
+    const loudest = async () => {
+      const t = await hold();
+      await W(900);
+      await t.up();
+      await s.until(idle);
+      return Math.max(...(await s.ctl()).talk_chunks.map((c) => c.peak));
+    };
+    const loud = await loudest();
+    await s.ev(`($('cfg-toggle').click(),1)`);
+    await s.until(`vis($('cfg-talkvol'))`);
+    ok('talk volume starts at full', await s.ev(`$('cfg-talkvol').value==='1'&&talk.volume===1`));
+    await s.shot('talk-volume');
+    await s.ev(`($('cfg-talkvol').value='0.25',$('cfg-talkvol').dispatchEvent(new Event('change')),$('cfg-toggle').click(),1)`);
+    const soft = await loudest();
+    ok(`low talk volume sends a quarter of the level (${loud} to ${soft})`, soft > 100 && Math.abs(soft / loud - 0.25) < 0.05);
+    await s.open();
+    await spy();
+    await streaming();
+    ok('talk volume is remembered', await s.ev(`$('cfg-talkvol').value==='0.25'&&talk.volume===0.25`));
+    await s.ev(`(localStorage.setItem('cam-talk-volume','loud'),1)`);
+    await s.open();
+    await spy();
+    await streaming();
+    ok('an unknown stored volume means full', await s.ev(`$('cfg-talkvol').value==='1'&&talk.volume===1`));
+    await s.ev(`(localStorage.removeItem('cam-talk-volume'),1)`);
+
     // Taps and synthetic clicks only say how to use it.
     await reset();
     const tapUp = await press();
