@@ -30,6 +30,7 @@ h2 { font-size: 14px; font-weight: 600; margin: 0; }
 .btn:hover:not(:disabled) { background: var(--hover); }
 .btn:active:not(:disabled) { scale: .97; }
 .btn:disabled { opacity: .45; cursor: not-allowed; }
+.btn[aria-disabled="true"] { opacity: .45; }
 .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
 .btn.primary:hover:not(:disabled) { background: color-mix(in oklch, var(--accent) 88%, #000); }
 .btn.ghost { border-color: transparent; background: none; color: var(--muted); }
@@ -75,12 +76,18 @@ main { flex: 1; min-height: 0; display: flex; }
 .frame-overlay { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; padding: 24px; text-align: center; background: #0a0a0a; }
 .frame-overlay p { margin: 0; color: var(--muted); max-width: 36ch; font-size: 13px; }
 .stall { position: absolute; top: 8px; left: 8px; max-width: calc(100% - 16px); margin: 0; padding: 4px 8px; border-radius: var(--r-sm); background: rgb(0 0 0 / 72%); font-size: 12px; font-variant-numeric: tabular-nums; pointer-events: none; }
+.talk-pill { position: absolute; top: 8px; right: 8px; max-width: calc(100% - 16px); margin: 0; padding: 4px 8px; border-radius: var(--r-sm); background: rgb(0 0 0 / 72%); font-size: 12px; font-variant-numeric: tabular-nums; pointer-events: none; }
+.frame:has(.talk-pill:not([hidden])) .stall { max-width: calc(100% - 172px); }
 .cd-num { font-size: 28px; font-weight: 600; font-variant-numeric: tabular-nums; line-height: 1.1; }
 .cd-track { width: 160px; height: 4px; border-radius: 2px; background: var(--line); overflow: hidden; }
 .cd-bar { height: 100%; width: 100%; background: var(--accent); transform-origin: left; transition: transform .25s linear; }
 
-.tools { width: min(100cqw, calc((100cqh - 44px) * 4 / 3)); display: flex; gap: 8px; }
+.tools { width: min(100cqw, calc((100cqh - 44px) * 4 / 3)); display: flex; flex-wrap: wrap; gap: 8px; }
 .tools .gap { flex: 1; }
+/* Too narrow for one row (Settings open in a small window): icons get their own. */
+@container (max-width: 450px) { .tools .gap { flex-basis: 100%; height: 0; margin: -4px 0; } }
+#talk { touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
+#talk.talking { background: var(--accent); border-color: var(--accent); color: #fff; }
 
 .pad { grid-area: 1 / 1; place-self: end; margin: 16px; z-index: 1; width: 132px; height: 132px; display: grid; grid-template: repeat(3, 1fr) / repeat(3, 1fr); border-radius: 50%; background: rgb(0 0 0 / 62%); border: 1px solid rgb(255 255 255 / 14%); }
 .pad button { border: 0; background: none; color: #fff; display: grid; place-items: center; cursor: pointer; touch-action: none; border-radius: var(--r); padding: 0; }
@@ -228,6 +235,7 @@ dialog#viewer::backdrop { background: rgb(0 0 0 / 82%); }
 <symbol id="ic-vid" viewBox="0 0 24 24"><path d="m16 13 5.2 3.5a.5.5 0 0 0 .8-.4V7.9a.5.5 0 0 0-.8-.4L16 10.5"/><rect x="2" y="6" width="14" height="12" rx="2"/></symbol>
 <symbol id="ic-mute" viewBox="0 0 24 24"><path d="M11 4.7a.7.7 0 0 0-1.2-.5L6.4 7.6a1.4 1.4 0 0 1-1 .4H3a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2.4a1.4 1.4 0 0 1 1 .4l3.4 3.4a.7.7 0 0 0 1.2-.5zM22 9l-6 6M16 9l6 6"/></symbol>
 <symbol id="ic-vol" viewBox="0 0 24 24"><path d="M11 4.7a.7.7 0 0 0-1.2-.5L6.4 7.6a1.4 1.4 0 0 1-1 .4H3a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2.4a1.4 1.4 0 0 1 1 .4l3.4 3.4a.7.7 0 0 0 1.2-.5z"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/><path d="M19.1 5a10 10 0 0 1 0 14"/></symbol>
+<symbol id="ic-mic" viewBox="0 0 24 24"><path d="M12 19v3"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><rect x="9" y="2" width="6" height="13" rx="3"/></symbol>
 <symbol id="ic-re" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-9-9c2.5 0 4.9 1 6.7 2.7L21 8"/><path d="M21 3v5h-5"/></symbol>
 <symbol id="ic-set" viewBox="0 0 24 24"><path d="M3 5h11M18 5h3M3 12h3M10 12h11M3 19h9M16 19h5"/><circle cx="16" cy="5" r="2"/><circle cx="8" cy="12" r="2"/><circle cx="14" cy="19" r="2"/></symbol>
 <symbol id="ic-x" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></symbol>
@@ -267,6 +275,8 @@ dialog#viewer::backdrop { background: rgb(0 0 0 / 82%); }
       <div class="frame">
         <img id="live" alt="Live camera feed" hidden>
         <p class="stall" id="stall" hidden></p>
+        <p class="talk-pill" id="talk-pill" hidden></p>
+        <span class="sr-only" id="talk-sr" aria-live="polite"></span>
         <div class="frame-overlay" id="countdown" hidden>
           <span class="cd-num" id="cd-num">10 s</span>
           <div class="cd-track"><div class="cd-bar" id="cd-bar"></div></div>
@@ -284,6 +294,7 @@ dialog#viewer::backdrop { background: rgb(0 0 0 / 82%); }
         <button type="button" class="btn" id="record"><svg class="i"><use href="#ic-vid"/></svg>Record 10 s</button>
         <span class="gap"></span>
         <button type="button" class="btn ghost icon" id="audio-toggle" aria-label="Turn sound on" title="Turn sound on" aria-pressed="false"><svg class="i"><use href="#ic-mute"/></svg></button>
+        <button type="button" class="btn ghost icon" id="talk" aria-label="Hold to talk" title="Hold to talk" aria-pressed="false"><svg class="i"><use href="#ic-mic"/></svg></button>
         <button type="button" class="btn ghost icon" id="reload-live" aria-label="Reload live" title="Reload live"><svg class="i"><use href="#ic-re"/></svg></button>
         <button type="button" class="btn ghost icon" id="cfg-toggle" aria-label="Settings" title="Settings" aria-expanded="false" aria-controls="settings"><svg class="i"><use href="#ic-set"/></svg></button>
       </div>
@@ -544,6 +555,7 @@ var cam = {
   releaseLive: function (clearFailure) {
     this.streamMisses = 0;
     liveAudio.stop();
+    talk.stop('live-stop');
     if (this.retryTimer) { clearTimeout(this.retryTimer); this.retryTimer = null; }
     liveEl.removeAttribute('src');
     if (this.liveState === 'streaming' || this.liveState === 'connecting') {
@@ -596,6 +608,7 @@ var cam = {
     $('save').disabled = busy || saveInFlight;
     $('reload-live').disabled = busy;
     audioBtn.disabled = busy;
+    talk.sync();
     $('cfg-tg-test').disabled = busy || settingsState !== 'ready';
     padBtns.forEach(function (b) { b.disabled = busy; });
     Array.prototype.forEach.call($('dayclips').querySelectorAll('button[data-sd-dl]'), function (b) {
@@ -757,6 +770,7 @@ liveEl.addEventListener('load', function () {
   cam.syncAll();
 });
 liveEl.addEventListener('error', function () {
+  talk.stop('live-error');
   if (!liveEl.getAttribute('src') || activeView !== 'v-cam' || cam.ops.length > 0) { return; }
   if (cam.retries < MAX_LIVE_RETRIES) {
     cam.retries += 1;
@@ -799,6 +813,7 @@ var liveAudio = {
   RS_CUTOFF: 0.95,
 
   on: false,
+  muted: false,
   session: 0,
   ctx: null,
   abort: null,
@@ -812,6 +827,14 @@ var liveAudio = {
   rsTableRate: 0,
 
   isOn: function () { return this.on; },
+
+  /* Silence while talking: the stream stays open, so nothing has to be restored. */
+  setMuted: function (on) {
+    this.muted = on;
+    if (on) { this._clearSources(); }
+    this.nextTime = 0;
+    this._resetResampler();
+  },
 
   toggle: function () {
     if (cam.ops.length > 0) { return; }
@@ -1016,7 +1039,7 @@ var liveAudio = {
       this.carryByte = bytes[bytes.length - 1];
       bytes = bytes.subarray(0, bytes.length - 1);
     }
-    if (!bytes.length) { return; }
+    if (!bytes.length || this.muted) { return; }
     var n8k = bytes.length / 2;
     var samples = new Float32Array(n8k);
     var i, v;
@@ -1062,6 +1085,367 @@ var liveAudio = {
 };
 function stopAudio() { liveAudio.stop(); }
 audioBtn.onclick = function () { liveAudio.toggle(); };
+
+/* Talk back: hold a button, send the microphone to the camera. */
+var talkBtn = $('talk'), talkPill = $('talk-pill'), talkSr = $('talk-sr');
+var TALK_INSECURE = 'Talking needs a secure address. Browsers block the microphone on http pages. Open the camera at its https address; the steps are in docs/npm-cam-route.md.';
+
+/* Linear resampling to signed 16-bit, continuous across input blocks. It also
+   runs inside the audio worklet, so it must not use anything outside itself. */
+function talkDownsampler(inRate, outRate, block, emit) {
+  var step = inRate / outRate, pos = 0, seen = 0, prev = 0, out = new Int16Array(block), n = 0;
+  return function (input) {
+    for (var i = 0; i < input.length; i++, seen++) {
+      var x = input[i];
+      while (pos <= seen) {
+        var v = Math.max(-1, Math.min(1, prev + (x - prev) * (pos - seen + 1)));
+        out[n++] = v < 0 ? v * 32768 : v * 32767;
+        pos += step;
+        if (n === block) { emit(out); out = new Int16Array(block); n = 0; }
+      }
+      prev = x;
+    }
+  };
+}
+
+function talkFailure(status, body) {
+  if (status === 409 || body.error === 'no-live') { return 'Talking needs live video. Press Reload live, then try again.'; }
+  if (status === 503 || body.error === 'talk-busy') { return 'Someone else is talking. Try again in a moment.'; }
+  if (status === 429 || body.error === 'too-long') { return 'Talk limit reached. Wait a moment and try again.'; }
+  return 'Could not send audio (HTTP ' + status + '). Try again.';
+}
+
+/* One hold's audio, one request at a time. `after` is the previous hold's
+   `done`, so its last request frees the camera before this one starts. */
+function talkUpload(id, after, limits, onError) {
+  var url = 'dev/' + UID + '/talk?id=' + id;
+  var queue = [], queued = 0, tail = null, ctl = null, busy = false, dead = false, dropSince = 0, settle;
+  var up = { used: false };
+  up.done = new Promise(function (resolve) {
+    settle = function () { if (after) { after.then(resolve); } else { resolve(); } };
+  });
+
+  function post(body, end, control) {
+    var timer = setTimeout(function () { control.abort(); }, limits.FETCH_TIMEOUT_MS);
+    return fetch(url + (end ? '&end=1' : ''), {
+      method: 'POST', cache: 'no-store', signal: control.signal,
+      headers: { 'Content-Type': 'application/octet-stream' }, body: body
+    }).then(function (r) {
+      return r.json().catch(function () { return {}; }).then(function (j) {
+        if (!r.ok) { var e = new Error('HTTP ' + r.status); e.status = r.status; e.text = talkFailure(r.status, j); throw e; }
+        return j;
+      });
+    }).finally(function () { clearTimeout(timer); });
+  }
+
+  function fail(text, release) {
+    dead = true;
+    queue = [];
+    if (release && up.used) { post(new Uint8Array(0), true, new AbortController()).catch(function () {}).then(settle); }
+    else { settle(); }
+    onError(text);
+  }
+
+  function pump() {
+    if (busy || dead) { return; }
+    var end = tail !== null, body;
+    if (end) {
+      var parts = queue.concat([tail]), off = 0;
+      body = new Uint8Array(parts.reduce(function (n, p) { return n + p.length; }, 0));
+      parts.forEach(function (p) { body.set(p, off); off += p.length; });
+      queue = [];
+      if (!body.length && !up.used) { dead = true; settle(); return; }
+    } else {
+      body = queue.shift();
+      if (!body) { return; }
+      queued -= body.length;
+    }
+    busy = true;
+    up.used = true;
+    ctl = new AbortController();
+    post(body, end, ctl).then(function (j) {
+      if (dead) { return; }
+      if (end) { dead = true; settle(); return; }
+      busy = false;
+      if (j.sent === 0 && j.dropped > 0) {
+        dropSince = dropSince || Date.now();
+        if (Date.now() - dropSince >= limits.DROP_STOP_MS) { fail('The camera is not receiving. Try again.', true); return; }
+      } else { dropSince = 0; }
+      pump();
+    }, function (e) {
+      if (dead) { return; }
+      /* An empty last request only frees the camera: nothing was lost. */
+      if (end && !body.length) { dead = true; settle(); return; }
+      fail(e.text || 'Could not send audio (' + errMsg(e) + '). Try again.', !(e && (e.status === 409 || e.status === 429 || e.status === 503)));
+    });
+  }
+
+  if (after) {
+    busy = true;
+    after.then(function () { busy = false; pump(); });
+  }
+
+  up.push = function (bytes) {
+    queue.push(bytes);
+    queued += bytes.length;
+    while (queued > limits.MAX_QUEUE_SAMPLES * 2 && queue.length > 1) { queued -= queue.shift().length; }
+    pump();
+  };
+  up.finish = function (rest) { tail = rest; pump(); };
+  /* Drop what is waiting. `release` frees the camera for the next talker. */
+  up.cancel = function (release) {
+    var wasDead = dead;
+    if (wasDead) { return; }
+    dead = true;
+    queue = [];
+    if (ctl) { ctl.abort(); }
+    if (release && up.used) { post(new Uint8Array(0), true, new AbortController()).catch(function () {}).then(settle); }
+    else if (!wasDead) { settle(); }
+  };
+  return up;
+}
+
+var talk = {
+  SOURCE_RATE: 8000,
+  CHUNK_SAMPLES: 1920, /* 240 ms: three 80 ms camera packets */
+  MAX_QUEUE_SAMPLES: 3840,
+  MAX_HOLD_MS: 30000,
+  MIN_HOLD_MS: 250,
+  FETCH_TIMEOUT_MS: 3000,
+  UNMUTE_DELAY_MS: 500,
+  DROP_STOP_MS: 1000,
+
+  state: 'idle',
+  session: 0,
+  startedAt: 0,
+  pointerId: null,
+  key: null,
+  sawInput: false,
+  inputTimer: null,
+  releasedOpening: null,
+  ctx: null,
+  stream: null,
+  nodes: [],
+  chunk: null,
+  filled: 0,
+  upload: null,
+  maxTimer: null,
+  tickTimer: null,
+  unmuteTimer: null,
+
+  canUseMic: function () { return !!(window.isSecureContext && navigator.mediaDevices && navigator.mediaDevices.getUserMedia); },
+
+  isAllowed: function () {
+    return activeView === 'v-cam' && cam.liveState === 'streaming' && cam.ops.length === 0 && cam.gatewayFound !== false;
+  },
+
+  /* Without a secure page the button stays clickable, to say why. */
+  sync: function () {
+    var secure = this.canUseMic();
+    var label = secure ? 'Hold to talk' : 'Talk (needs a secure page)';
+    talkBtn.setAttribute('aria-label', label);
+    talkBtn.title = label;
+    if (!secure) {
+      talkBtn.disabled = false;
+      talkBtn.setAttribute('aria-disabled', 'true');
+      this.stop('unavailable');
+      return;
+    }
+    talkBtn.removeAttribute('aria-disabled');
+    var ok = this.isAllowed();
+    talkBtn.disabled = !ok;
+    if (!ok) { this.stop('unavailable'); }
+  },
+
+  start: function (source, ref) {
+    if (this.state !== 'idle') { return; }
+    clearError();
+    if (!this.canUseMic()) { showError(TALK_INSECURE); return; }
+    if (!this.isAllowed()) { return; }
+    var self = this;
+    var sess = ++this.session;
+    this.state = 'opening';
+    this.startedAt = Date.now();
+    this.pointerId = source === 'pointer' ? ref : null;
+    this.key = source === 'key' ? ref : null;
+    clearTimeout(this.unmuteTimer);
+    liveAudio.setMuted(true);
+    talkBtn.classList.add('talking');
+    talkBtn.setAttribute('aria-pressed', 'true');
+    talkPill.textContent = 'Opening microphone…';
+    talkPill.hidden = false;
+    talkSr.textContent = '';
+    function failed(e) {
+      if (sess !== self.session) { return; }
+      self.stop('error');
+      var name = e && e.name;
+      if (name === 'NotAllowedError' || name === 'PermissionDeniedError') { showError('The microphone is blocked. Allow it for this site in the browser settings, then hold to talk.'); }
+      else if (name === 'NotFoundError' || name === 'DevicesNotFoundError') { showError('No microphone found. Connect one and try again.'); }
+      else { showError('Could not open microphone (' + errMsg(e) + '). Try again.'); }
+    }
+    try {
+      /* Its own context (stopping live sound suspends that one), created
+         during the press so browsers let it run. */
+      var AC = window.AudioContext || window.webkitAudioContext;
+      this.ctx = new AC();
+      if (this.ctx.resume) { this.ctx.resume().catch(function () {}); }
+      navigator.mediaDevices.getUserMedia({
+        audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true }
+      }).then(function (stream) { self._opened(sess, stream).catch(failed); }, failed);
+    } catch (e) { failed(e); }
+  },
+
+  _opened: function (sess, stream) {
+    var self = this;
+    if (sess !== this.session) {
+      stream.getTracks().forEach(function (t) { t.stop(); });
+      /* Released during the permission prompt: say that the next hold works. */
+      var r = this.releasedOpening;
+      if (r && r.sess === sess && this.session === sess + 1 && (r.held >= this.MIN_HOLD_MS || Date.now() - r.start >= 1000)) {
+        showToast('Microphone ready. Hold to talk.');
+      }
+      return Promise.resolve();
+    }
+    this.stream = stream;
+    var ctx = this.ctx;
+    this.nodes = [ctx.createMediaStreamSource(stream)];
+    /* 6th order Butterworth at 3.2 kHz, so nothing folds into the 8 kHz audio. */
+    [-5.72, -3.01, 5.72].forEach(function (q) {
+      var f = ctx.createBiquadFilter();
+      f.type = 'lowpass';
+      f.frequency.value = 3200;
+      f.Q.value = q;
+      self.nodes[self.nodes.length - 1].connect(f);
+      self.nodes.push(f);
+    });
+    this.chunk = new Int16Array(this.CHUNK_SAMPLES);
+    this.filled = 0;
+    var upload = talkUpload('t' + Date.now().toString(36) + '-' + sess, this.upload && this.upload.done, this, function (text) {
+      if (self.upload !== upload) { return; }
+      self.stop('error');
+      showError(text);
+    });
+    return this._capture(ctx, function (samples) { if (sess === self.session) { self._collect(samples); } }).then(function (node) {
+      if (sess !== self.session) { return; }
+      /* Muted output: the graph has to reach the destination to run. */
+      var mute = ctx.createGain();
+      mute.gain.value = 0;
+      self.nodes[self.nodes.length - 1].connect(node);
+      node.connect(mute);
+      mute.connect(ctx.destination);
+      self.nodes.push(node, mute);
+      self.upload = upload;
+      self.state = 'talking';
+      function lost() {
+        if (sess !== self.session) { return; }
+        self.stop('mic-ended');
+        showError('The microphone stopped. Hold to talk again.');
+      }
+      stream.getAudioTracks().forEach(function (t) {
+        t.addEventListener('ended', lost);
+        t.addEventListener('mute', lost);
+      });
+      ctx.addEventListener('statechange', function () { if (ctx.state !== 'running') { lost(); } });
+      talkSr.textContent = 'Microphone open. Talking.';
+      var until = Date.now() + self.MAX_HOLD_MS;
+      function draw() { talkPill.textContent = 'Talking · ' + Math.max(0, Math.ceil((until - Date.now()) / 1000)) + ' s left'; }
+      draw();
+      self.tickTimer = setInterval(draw, 1000);
+      self.maxTimer = setTimeout(function () { self.stop('timeout'); }, self.MAX_HOLD_MS);
+    });
+  },
+
+  /* A node that hands 8 kHz blocks of 20 ms to `onSamples`. */
+  _capture: function (ctx, onSamples) {
+    var rate = this.SOURCE_RATE, block = rate / 50;
+    function fallback() {
+      var node = ctx.createScriptProcessor(4096, 1, 1);
+      var push = talkDownsampler(ctx.sampleRate, rate, block, onSamples);
+      node.onaudioprocess = function (ev) { push(ev.inputBuffer.getChannelData(0)); };
+      return node;
+    }
+    if (!ctx.audioWorklet || !window.AudioWorkletNode) { return Promise.resolve().then(fallback); }
+    var code = talkDownsampler.toString() + '\n' +
+      'registerProcessor("talk-capture", class extends AudioWorkletProcessor {' +
+      ' constructor() { super(); var port = this.port;' +
+      ' this.push = talkDownsampler(sampleRate, ' + rate + ', ' + block + ', function (b) { port.postMessage(b, [b.buffer]); }); }' +
+      ' process(inputs) { if (inputs[0][0]) { this.push(inputs[0][0]); } return true; } });';
+    var url = URL.createObjectURL(new Blob([code], { type: 'text/javascript' }));
+    return ctx.audioWorklet.addModule(url).then(function () {
+      var node = new AudioWorkletNode(ctx, 'talk-capture', { channelCount: 1, channelCountMode: 'explicit', outputChannelCount: [1] });
+      node.port.onmessage = function (ev) { onSamples(ev.data); };
+      return node;
+    }).catch(fallback).finally(function () { URL.revokeObjectURL(url); });
+  },
+
+  _collect: function (samples) {
+    for (var i = 0; i < samples.length; i++) {
+      this.chunk[this.filled++] = samples[i];
+      if (this.filled === this.chunk.length) {
+        this.upload.push(new Uint8Array(this.chunk.buffer));
+        this.chunk = new Int16Array(this.CHUNK_SAMPLES);
+        this.filled = 0;
+      }
+    }
+  },
+
+  _closeMic: function () {
+    if (this.stream) { this.stream.getTracks().forEach(function (t) { t.stop(); }); this.stream = null; }
+    this.nodes.splice(0).forEach(function (n) {
+      if (n.port) { n.port.onmessage = null; }
+      if (n.onaudioprocess) { n.onaudioprocess = null; }
+      try { n.disconnect(); } catch (e) {}
+    });
+    if (this.ctx) {
+      try { this.ctx.close().catch(function () {}); } catch (e) {}
+      this.ctx = null;
+    }
+  },
+
+  /* Safe at any time. Only 'release' sends what is left; anything else drops it. */
+  stop: function (reason) {
+    var liveGone = reason === 'live-stop' || reason === 'live-error' || reason === 'unavailable';
+    var prev = this.state;
+    if (prev === 'idle') {
+      if (liveGone && this.upload) { this.upload.cancel(false); }
+      return;
+    }
+    var sess = this.session++;
+    var held = Date.now() - this.startedAt;
+    var upload = prev === 'talking' ? this.upload : null;
+    var unmuteIn = 0;
+    this.state = 'idle';
+    this.pointerId = null;
+    this.key = null;
+    clearTimeout(this.maxTimer);
+    clearInterval(this.tickTimer);
+    this._closeMic();
+    talkBtn.classList.remove('talking');
+    talkBtn.setAttribute('aria-pressed', 'false');
+    talkPill.hidden = true;
+    if (prev === 'talking') { talkSr.textContent = 'Stopped talking.'; }
+    if (reason === 'release') {
+      var tap = held < this.MIN_HOLD_MS && !(upload && upload.used);
+      if (!upload) { this.releasedOpening = { sess: sess, held: held, start: this.startedAt }; }
+      else if (tap) { upload.cancel(false); }
+      else {
+        upload.finish(new Uint8Array(this.chunk.buffer, 0, this.filled * 2).slice());
+        unmuteIn = this.UNMUTE_DELAY_MS;
+      }
+      if (tap) { showToast('Hold the button to talk'); }
+    } else {
+      if (upload) { upload.cancel(!liveGone); }
+      else if (liveGone && this.upload) { this.upload.cancel(false); }
+      if (!upload && reason === 'blur') { this.releasedOpening = { sess: sess, held: 0, start: this.startedAt }; }
+      if (reason === 'timeout') {
+        unmuteIn = this.UNMUTE_DELAY_MS;
+        showToast('Stopped after 30 s. Hold again to keep talking.');
+      }
+    }
+    if (unmuteIn) { this.unmuteTimer = setTimeout(function () { liveAudio.setMuted(false); }, unmuteIn); }
+    else { liveAudio.setMuted(false); }
+  }
+};
 
 /* Tabs */
 function switchTab(v) {
@@ -1274,6 +1658,42 @@ padEl.addEventListener('keydown', function (ev) {
 window.addEventListener('keyup', function (ev) { if (pad.key && ev.key === pad.key) { pad.releaseHold(); } });
 window.addEventListener('blur', function () { pad.cancel(); });
 document.addEventListener('visibilitychange', function () { if (document.hidden) { pad.cancel(); } cam.watchHidden(); });
+
+/* Talk button: held by pointer, Space or Enter. */
+function isTalkKey(ev) { return ev.key === ' ' || ev.key === 'Enter'; }
+function onTalkPointerEnd(ev) {
+  if (talk.pointerId !== null && ev.pointerId === talk.pointerId) { talk.stop('release'); }
+  /* The click after a release can come late; an assistive click has no press. */
+  clearTimeout(talk.inputTimer);
+  talk.inputTimer = setTimeout(function () { talk.sawInput = false; }, 500);
+}
+talkBtn.addEventListener('contextmenu', function (ev) { ev.preventDefault(); });
+talkBtn.addEventListener('pointerdown', function (ev) {
+  if (ev.pointerType === 'mouse' && ev.button !== 0) { return; }
+  clearTimeout(talk.inputTimer);
+  talk.sawInput = true;
+  if (talkBtn.setPointerCapture) { try { talkBtn.setPointerCapture(ev.pointerId); } catch (e) {} }
+  talk.start('pointer', ev.pointerId);
+});
+['pointerup', 'pointercancel', 'lostpointercapture'].forEach(function (type) { talkBtn.addEventListener(type, onTalkPointerEnd); });
+window.addEventListener('pointerup', onTalkPointerEnd);
+window.addEventListener('pointercancel', onTalkPointerEnd);
+talkBtn.addEventListener('click', function () {
+  if (talk.sawInput) { talk.sawInput = false; return; }
+  if (!talk.canUseMic()) { showError(TALK_INSECURE); }
+  else { showToast('Hold the button to talk'); }
+});
+talkBtn.addEventListener('keydown', function (ev) {
+  if (!isTalkKey(ev)) { return; }
+  ev.preventDefault();
+  if (!ev.repeat) { talk.start('key', ev.key); }
+});
+talkBtn.addEventListener('keyup', function (ev) { if (isTalkKey(ev)) { ev.preventDefault(); } });
+window.addEventListener('keyup', function (ev) { if (talk.key !== null && ev.key === talk.key) { talk.stop('release'); } });
+talkBtn.addEventListener('blur', function () { talk.stop('blur'); });
+window.addEventListener('blur', function () { talk.stop('blur'); });
+document.addEventListener('visibilitychange', function () { if (document.hidden) { talk.stop('hidden'); } });
+talk.sync();
 /* The back/forward cache would keep the stream open; pageshow takes it back. */
 window.addEventListener('pagehide', function () { cam.parked = true; cam.releaseLive(false); });
 window.addEventListener('pageshow', function () { cam.watchHidden(); });

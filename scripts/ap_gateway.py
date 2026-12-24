@@ -16,6 +16,8 @@ Routes:
     GET /dev/settings              runtime settings JSON
     POST /dev/settings             validate + persist settings JSON
     POST /dev/ap-camera/ir?on=0|1  IR LED (manual, #28 phase 1)
+    POST /dev/ap-camera/talk       play s16le 8 kHz mono PCM on the camera
+                                   (?id=<talk id>&end=1; needs a live viewer)
 
 Each viewer opens its own camera connection and closes it (code 0)
 on disconnect, so the camera never stays poisoned (see #10).
@@ -35,6 +37,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from camclock import camera_unix_timer, cordoba_now  # noqa: E402
+from g711 import TALK_PACKET_SEC, pcm_to_talk_packets  # noqa: E402
 from log import log  # noqa: E402
 
 CAMERA = ("192.168.169.1", 6123)
@@ -1555,6 +1558,207 @@ def _fresh_frame():
     return None
 
 
+# Talk-back limits.
+_TALK_MAX_BODY = 16000      # 1 s of 8 kHz s16le
+_TALK_READ_TIMEOUT = 2.0
+_TALK_MAX_OUTQ = 4096       # about 0.5 s of A-law not yet taken by the camera
+_TALK_IDLE_SEC = 1.0
+_TALK_MAX_SEC = 60.0
+_TALK_COOLDOWN_SEC = 5.0
+
+
+def _live_get_with_gen():
+    """(socket or None, generation) of the live session, read together."""
+    with _live_sock_lock:
+        return _live_sock, _live_gen
+
+
+def _socket_outq(sock) -> int:
+    """Bytes the kernel still holds for the peer; 0 when it cannot tell."""
+    try:
+        import fcntl
+        import struct
+        import termios
+
+        raw = fcntl.ioctl(sock._socket.fileno(), termios.TIOCOUTQ, bytes(4))
+        return struct.unpack("i", raw)[0]
+    except (ImportError, AttributeError, OSError, ValueError):
+        return 0
+
+
+class _TalkError(Exception):
+    def __init__(self, status: int, error: str) -> None:
+        super().__init__(error)
+        self.status = status
+        self.error = error
+
+
+class _TalkRun:
+    """One press of the talk button, possibly spread over many requests."""
+
+    def __init__(self, talk_id, gen: int, now: float) -> None:
+        self.id = talk_id           # None: a complete talk in one request
+        self.gen = gen              # live session it belongs to
+        self.started = self.last_seen = self.next_due = now
+        self.sent = 0
+        self.dropped = 0
+
+
+class _Talk:
+    """One talker at a time on the live camera connection.
+
+    It never opens a camera connection: without a live viewer it refuses.
+    The lock guards the state only and is never held while sleeping or
+    sending, so a second caller is refused at once.
+    """
+
+    def __init__(self, clock=None, sleep=None, outq_fn=None, session_fn=None,
+                 send_fn=None, clear_live_fn=None, log_fn=None) -> None:
+        import time as _time
+
+        self._clock = clock or _time.monotonic
+        self._sleep = sleep or _time.sleep
+        self._outq = outq_fn or _socket_outq
+        self._session = session_fn or _live_get_with_gen
+        self._send = send_fn or _send_pkt
+        self._clear_live = clear_live_fn or (lambda sock: _live_clear_if(sock))
+        # print: the gateway runs its loggers at WARNING.
+        self._log = log_fn or (lambda line: print(line, flush=True))
+        self._lock = threading.Lock()
+        self._run = None
+        self._in_flight = False
+        self._end_requested = False
+        self._cooldown_until = 0.0
+
+    def play(self, talk_id, pcm: bytes, gone, end: bool = False) -> dict:
+        """Send `pcm` to the camera in real time; returns once it is sent.
+
+        `gone()` true means the caller left. Raises _TalkError.
+        """
+        run = self._claim(talk_id or None)
+        sent = dropped = 0
+        next_due = run.next_due
+        finished = True
+        try:
+            for packet in pcm_to_talk_packets(pcm):
+                if gone():
+                    break
+                now = self._clock()
+                if next_due > now:
+                    if not self._wait(next_due - now, run, gone):
+                        break
+                    now = self._clock()
+                sock = self._current_sock(run)
+                if now - run.started >= _TALK_MAX_SEC:
+                    raise self._too_long(now)
+                next_due = max(next_due, now) + TALK_PACKET_SEC
+                if self._outq(sock) > _TALK_MAX_OUTQ:
+                    dropped += 1
+                    continue
+                try:
+                    self._send(sock, packet)
+                except Exception as exc:  # noqa: BLE001 - dead socket
+                    log("ap-gateway").warn("talk: send failed (%s)", exc)
+                    self._clear_live(sock)
+                    raise _TalkError(409, "no-live") from exc
+                sent += 1
+            else:
+                finished = end or run.id is None
+        finally:
+            with self._lock:
+                self._in_flight = False
+                run.last_seen = self._clock()
+                run.next_due = next_due
+                run.sent += sent
+                run.dropped += dropped
+                if finished or self._end_requested:
+                    self._finish()
+        return {"sent": sent, "dropped": dropped}
+
+    def end(self, talk_id: str) -> bool:
+        """Release the lock held by `talk_id`. False: someone else holds it."""
+        with self._lock:
+            self._expire(self._clock())
+            if self._run is None:
+                return True
+            if self._run.id != talk_id:
+                return False
+            if self._in_flight:
+                # The audio already here is still played.
+                self._end_requested = True
+            else:
+                self._finish()
+            return True
+
+    def _claim(self, talk_id) -> _TalkRun:
+        sock, gen = self._session()
+        if sock is None:
+            raise _TalkError(409, "no-live")
+        with self._lock:
+            now = self._clock()
+            if now < self._cooldown_until:
+                raise _TalkError(429, "too-long")
+            self._expire(now)
+            if self._in_flight:
+                raise _TalkError(503, "talk-busy")
+            run = self._run
+            if run is not None and gen != run.gen:
+                same = talk_id is not None and talk_id == run.id
+                self._finish()
+                if same:
+                    raise _TalkError(409, "no-live")
+                run = None
+            if run is None:
+                run = self._run = _TalkRun(talk_id, gen, now)
+            elif talk_id != run.id:
+                raise _TalkError(503, "talk-busy")
+            elif now - run.started >= _TALK_MAX_SEC:
+                self._finish()
+                self._cooldown_until = now + _TALK_COOLDOWN_SEC
+                raise _TalkError(429, "too-long")
+            self._in_flight = True
+            run.last_seen = now
+            return run
+
+    def _current_sock(self, run: _TalkRun):
+        sock, gen = self._session()
+        if sock is None or gen != run.gen:
+            raise _TalkError(409, "no-live")
+        return sock
+
+    def _wait(self, seconds: float, run: _TalkRun, gone) -> bool:
+        """Sleep in slices; False when the caller left."""
+        while seconds > 0:
+            step = min(seconds, 0.05)
+            self._sleep(step)
+            seconds -= step
+            if gone():
+                return False
+            self._current_sock(run)
+        return True
+
+    def _too_long(self, now: float) -> _TalkError:
+        with self._lock:
+            self._cooldown_until = now + _TALK_COOLDOWN_SEC
+        return _TalkError(429, "too-long")
+
+    def _expire(self, now: float) -> None:
+        """Drop a talker that went quiet. Caller holds the lock."""
+        if self._run is not None and not self._in_flight \
+                and now - self._run.last_seen > _TALK_IDLE_SEC:
+            self._finish()
+
+    def _finish(self) -> None:
+        """Log the talk and forget it. Caller holds the lock."""
+        run, self._run = self._run, None
+        self._end_requested = False
+        self._log("talk: %.1fs, sent=%d, dropped=%d"
+                  % (run.last_seen - run.started, run.sent, run.dropped))
+
+
+_talk = _Talk()
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "APGateway/1.0"
@@ -1732,6 +1936,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if route == f"/dev/{UID}/ir":
             self._ir(query)
+            return
+        if route == f"/dev/{UID}/talk":
+            self._talk(query)
             return
         if route == "/dev/settings":
             self._settings_save()
@@ -2035,6 +2242,85 @@ class Handler(BaseHTTPRequestHandler):
         self._send(200, "application/json", len(body),
                    [("Connection", "close")])
         self.wfile.write(body)
+
+    def _talk(self, query) -> None:
+        """Play the posted PCM on the camera through the live session.
+
+        ?id= ties the chunks of one press together; end=1 marks the last
+        one, or releases the talker lock when the body is empty. A request
+        with no id is a complete talk.
+        """
+        def reply(code, obj):
+            body = json.dumps(obj).encode()
+            self._send(code, "application/json", len(body),
+                       [("Cache-Control", "no-store"),
+                        ("Connection", "close")])
+            self.wfile.write(body)
+
+        raw_length = self.headers.get("Content-Length", "").strip()
+
+        def refuse(code, error):
+            reply(code, {"error": error})
+            # Closing with unread bytes resets the connection, and the
+            # caller could lose the reply.
+            if raw_length.isdigit():
+                try:
+                    self.connection.settimeout(_TALK_READ_TIMEOUT)
+                    self.rfile.read(min(int(raw_length), 4 * _TALK_MAX_BODY))
+                except OSError:
+                    pass
+
+        # The type and fetch-site checks keep other websites out: a form
+        # cannot send this type, and a script needs a preflight we refuse.
+        site = self.headers.get("Sec-Fetch-Site")
+        if site is not None and site.strip().lower() != "same-origin":
+            refuse(403, "cross-site")
+            return
+        ctype = self.headers.get("Content-Type", "")
+        if ctype.split(";", 1)[0].strip().lower() != "application/octet-stream":
+            refuse(415, "bad-content-type")
+            return
+        try:
+            length = int(raw_length)
+        except ValueError:
+            refuse(411, "length-required")
+            return
+        talk_id = query.get("id", [""])[0][:64]
+        end = query.get("end", ["0"])[0] == "1"
+        if length == 0 and end and talk_id:
+            reply(200, {"sent": 0, "dropped": 0,
+                        "ended": _talk.end(talk_id)})
+            return
+        if length <= 0 or length % 2:
+            refuse(400, "bad-length")
+            return
+        if length > _TALK_MAX_BODY:
+            refuse(413, "too-large")
+            return
+        try:
+            self.connection.settimeout(_TALK_READ_TIMEOUT)
+            pcm = self.rfile.read(length)
+        except TimeoutError:
+            reply(408, {"error": "timeout"})
+            return
+        except OSError:
+            pcm = b""
+        if len(pcm) != length:
+            reply(400, {"error": "bad-length"})
+            return
+        try:
+            result = _talk.play(
+                talk_id, pcm,
+                lambda: self.wfile.closed or _conn_closed(self.connection),
+                end=end)
+        except _TalkError as exc:
+            result, code = {"error": exc.error}, exc.status
+        else:
+            code = 200
+        try:
+            reply(code, result)
+        except (OSError, ValueError):
+            pass  # the caller left
 
     def _ir(self, query) -> None:
         """Toggle the IR LED: ?on=0|1. Manual only (#28 phase 1);

@@ -87,6 +87,16 @@ paused" and a caption counts the time. Most pauses end on their own. After
 12 seconds without video the gateway reconnects to the camera; if the camera
 stays away, it keeps trying for several minutes. If the page cannot connect, it retries three times quickly, then about every 10 seconds while the camera is free. Reload live tries at once.
 
+Hold the microphone button (or hold Space/Enter when it has focus) while
+live video is running to talk through the camera's speaker over the existing
+live session. Live sound mutes locally while you talk and resumes shortly
+after you release; a countdown shows the time left, up to 30 s per hold. The
+microphone closes automatically when you release, hide the tab, blur the
+window, switch tabs, or live video stops. On plain HTTP
+(`http://<cam-domain>`) the button stays visible and explains why talking is
+unavailable; use HTTPS (see `docs/npm-cam-route.md`) or
+`http://localhost:8090/` via an SSH tunnel to enable the microphone.
+
 Some actions pause live video. Recording a clip, SD card work, a test
 alert, and leaving the Live tab stop live video and sound first. Clip
 recording and a test alert start live video again when they finish. SD card

@@ -33,6 +33,8 @@ async function session(w, h, mobile) {
       '--hide-scrollbars',
       '--autoplay-policy=no-user-gesture-required',
       '--mute-audio',
+      '--use-fake-device-for-media-stream',
+      '--use-fake-ui-for-media-stream',
       '--password-store=basic',
       '--remote-debugging-port=' + debugPort,
       '--user-data-dir=' + prof,
@@ -1592,6 +1594,326 @@ const G = {
       };
     })()`);
     ok('switching to SD tab stops sound immediately', sdStop.off && sdStop.stoppedAll);
+  },
+  async talk(s, ok) {
+    const reqs = async () => (await s.ctl()).log.filter((x) => x.p.endsWith('/talk'));
+    const reqUntil = async (test, ms = 4000) => {
+      for (const e = Date.now() + ms; Date.now() < e; await W(80)) if (test(await reqs())) return true;
+      return false;
+    };
+    const quiet = async () => {
+      await W(300);
+      const a = (await reqs()).length;
+      await W(700);
+      return a == (await reqs()).length;
+    };
+    const spy = () =>
+      s.ev(`(()=>{window.__tracks=[];const g=navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+        window.__gum=c=>g(c).then(m=>{__tracks.push(...m.getTracks());return m});
+        navigator.mediaDevices.getUserMedia=c=>__gum(c);return 1})()`);
+    const streaming = () => s.until(`cam.liveState==='streaming'&&!$('talk').disabled`, 8000);
+    const ended = `__tracks.length>0&&__tracks.every(t=>t.readyState==='ended')`;
+    const idle = `talk.state==='idle'&&$('talk-pill').hidden&&$('talk').getAttribute('aria-pressed')==='false'&&!$('talk').classList.contains('talking')`;
+    const reset = async () => {
+      await s.ctl({ clear: 1, talk_busy: 0, talk_drop: 0, talk_429: 0 });
+      await s.ev(`(__tracks.length=0,clearError(),$('toast').hidden=true,$('toast').textContent='',1)`);
+    };
+    const press = async () => {
+      const p = await s.box('#talk');
+      await s.mouse('mousePressed', p);
+      return () => s.mouse('mouseReleased', p);
+    };
+    const hold = async () => {
+      await streaming();
+      await reset();
+      const up = await press();
+      const sending = (await s.until(`talk.state==='talking'`)) && (await reqUntil((l) => l.length > 0));
+      return { up, sending };
+    };
+
+    // Plain HTTP: the button explains itself instead of doing nothing.
+    const insecure = await s.cmd('Page.addScriptToEvaluateOnNewDocument', {
+      source: `Object.defineProperty(window,'isSecureContext',{get:()=>false,configurable:true})`,
+    });
+    await s.open();
+    await s.until(`cam.liveState==='streaming'`);
+    ok(
+      'plain HTTP keeps the talk button visible and marked unavailable',
+      await s.ev(
+        `vis($('talk'))&&!$('talk').disabled&&$('talk').getAttribute('aria-disabled')==='true'&&/secure page/.test($('talk').getAttribute('aria-label'))&&$('talk').title===$('talk').getAttribute('aria-label')`,
+      ),
+    );
+    await s.ctl({ clear: 1 });
+    await s.click('#talk');
+    ok(
+      'plain HTTP click explains https and where the steps are',
+      await s.until(`vis($('error'))&&/https/.test($('error').textContent)&&/docs\\/npm-cam-route\\.md/.test($('error').textContent)`),
+    );
+    ok('plain HTTP sends no audio', (await quiet()) && (await reqs()).length == 0);
+    await s.cmd('Page.removeScriptToEvaluateOnNewDocument', { identifier: insecure.identifier });
+
+    await s.open();
+    await spy();
+    await streaming();
+    ok(
+      'secure page offers hold to talk between sound and reload',
+      await s.ev(
+        `!$('talk').hasAttribute('aria-disabled')&&$('talk').title==='Hold to talk'&&$('talk').previousElementSibling.id==='audio-toggle'&&$('talk').nextElementSibling.id==='reload-live'`,
+      ),
+    );
+    const talkType = await s.ev(
+      `fetch('dev/ap-camera/talk?id=x',{method:'POST',headers:{'Content-Type':'text/plain'},body:'xx'}).then(r=>r.json().then(j=>({status:r.status,error:j.error})))`,
+    );
+    ok(
+      'talk refuses other content types like the gateway',
+      talkType.status === 415 && talkType.error === 'bad-content-type',
+    );
+    const talkEnd = await s.ev(
+      `fetch('dev/ap-camera/talk?id=x&end=1',{method:'POST',headers:{'Content-Type':'application/octet-stream'},body:''}).then(r=>r.json())`,
+    );
+    ok(
+      'an empty end=1 with an id reports ended',
+      talkEnd.sent === 0 && talkEnd.dropped === 0 && talkEnd.ended === true,
+    );
+
+    // Normal hold and release.
+    let h = await hold();
+    ok(
+      'holding shows the button on and announces it',
+      await s.ev(
+        `$('talk').classList.contains('talking')&&$('talk').getAttribute('aria-pressed')==='true'&&/Talking/.test($('talk-sr').textContent)`,
+      ),
+    );
+    ok('capture runs in an AudioWorklet', await s.ev(`talk.nodes.some((n)=>n instanceof AudioWorkletNode)`));
+    ok('pill counts down', await s.until(`/^Talking · \\d+ s left$/.test($('talk-pill').textContent)`));
+    const place = await s.ev(`(()=>{$('stall').textContent='Picture paused for 59 s. Waiting for the camera.';$('stall').hidden=false;
+      const r=e=>e.getBoundingClientRect(),p=r($('talk-pill')),f=r(q('.frame')),
+      hit=e=>{const b=r(e);return p.left<b.right&&p.right>b.left&&p.top<b.bottom&&p.bottom>b.top};
+      const out={inside:p.left>=f.left&&p.right<=f.right&&p.top>=f.top&&p.bottom<=f.bottom,right:f.right-p.right,top:p.top-f.top,stall:hit($('stall')),pad:hit($('pad'))};
+      $('stall').hidden=true;return out})()`);
+    ok(
+      `pill sits top right of the picture, clear of the stall note and pad ${JSON.stringify(place)}`,
+      place.inside && place.right <= 10 && place.top <= 10 && !place.stall && !place.pad,
+    );
+    await s.shot('talking');
+    await W(1200);
+    await h.up();
+    const released = await s.until(`${idle}&&${ended}`);
+    ok('release turns the button off and ends every track', h.sending && released);
+    const finished = await reqUntil((l) => l.some((x) => x.q.end == '1'));
+    ok('release sends end=1', finished);
+    let st = await s.ctl();
+    const chunks = st.talk_chunks;
+    ok(
+      `audio arrives as even, non-silent PCM with one talk id (${chunks.length} chunks, ${st.talk_bytes} B)`,
+      chunks.length >= 4 &&
+        chunks.every((c) => c.bytes % 2 == 0 && c.id == chunks[0].id) &&
+        chunks.slice(0, -1).every((c) => c.bytes == 3840) &&
+        chunks.some((c) => c.peak > 500),
+    );
+    const span = chunks.at(-1).t - chunks[0].t;
+    const rate = Math.round(((st.talk_bytes - 3840) / span) * 1000);
+    ok(`audio is paced as 8 kHz s16le (about 16000 B/s, got ${rate})`, rate > 12000 && rate < 20000);
+    ok('nothing is sent after release', await quiet());
+    ok('release announces the stop', await s.ev(`/Stopped/.test($('talk-sr').textContent)&&!vis($('error'))`));
+
+    // Taps and synthetic clicks only say how to use it.
+    await reset();
+    const tapUp = await press();
+    await tapUp();
+    ok('quick tap says to hold', await s.until(`vis($('toast'))&&$('toast').textContent==='Hold the button to talk'`));
+    ok('quick tap sends nothing', (await quiet()) && (await reqs()).length == 0);
+    await s.until(idle);
+    await reset();
+    await s.ev(`($('talk').click(),1)`);
+    ok('synthetic click says to hold', await s.until(`$('toast').textContent==='Hold the button to talk'`, 1000));
+    ok('synthetic click opens nothing', await s.ev(`__tracks.length===0&&talk.state==='idle'`));
+
+    // Released while the permission prompt is still up.
+    await reset();
+    await s.ev(`(navigator.mediaDevices.getUserMedia=c=>new Promise(r=>window.__grant=r).then(()=>__gum(c)),1)`);
+    let up = await press();
+    await s.until(`$('talk-pill').textContent==='Opening microphone…'&&vis($('talk-pill'))`);
+    await W(400);
+    await up();
+    ok('releasing while the microphone opens turns the button off', await s.ev(idle));
+    await s.ev(`(__grant(),1)`);
+    ok(
+      'a late microphone is closed at once and says it is ready',
+      await s.until(`${ended}&&$('toast').textContent==='Microphone ready. Hold to talk.'`),
+    );
+    ok('a late microphone sends nothing', (await quiet()) && (await reqs()).length == 0);
+    await s.ev(`(navigator.mediaDevices.getUserMedia=c=>__gum(c),1)`);
+
+    // Losing focus while the permission prompt is up also says it is ready.
+    await reset();
+    await s.ev(`(navigator.mediaDevices.getUserMedia=c=>new Promise(r=>window.__grant=r).then(()=>__gum(c)),1)`);
+    up = await press();
+    await s.until(`$('talk-pill').textContent==='Opening microphone…'&&vis($('talk-pill'))`);
+    await s.ev(`(window.dispatchEvent(new Event('blur')),1)`);
+    await W(1100);
+    await s.ev(`(__grant(),1)`);
+    ok(
+      'a blur during opening still says the microphone is ready',
+      await s.until(`${ended}&&$('toast').textContent==='Microphone ready. Hold to talk.'`),
+    );
+    await s.ev(`(navigator.mediaDevices.getUserMedia=c=>__gum(c),1)`);
+    await up();
+
+    // Refused microphone.
+    await reset();
+    await s.ev(`(navigator.mediaDevices.getUserMedia=()=>Promise.reject(new DOMException('no','NotAllowedError')),1)`);
+    up = await press();
+    ok('refused microphone says how to allow it', await s.until(`vis($('error'))&&/blocked/.test($('error').textContent)&&${idle}`));
+    await up();
+    await s.ev(`(navigator.mediaDevices.getUserMedia=c=>__gum(c),1)`);
+
+    // Live sound is muted locally while talking, never stopped.
+    await s.click('#audio-toggle');
+    await s.until(`liveAudio.isOn()&&liveAudio.sources.length>0`);
+    h = await hold();
+    await W(400);
+    ok(
+      'live sound is muted while talking and stays on',
+      await s.ev(`liveAudio.muted===true&&liveAudio.sources.length===0&&liveAudio.isOn()&&$('audio-toggle').getAttribute('aria-pressed')==='true'`),
+    );
+    await h.up();
+    ok('sound stays muted just after release', await s.ev(`(await new Promise(r=>setTimeout(r,200)),liveAudio.muted===true)`));
+    ok('sound returns after release', await s.until(`liveAudio.muted===false&&liveAudio.sources.length>0`, 2000));
+    await s.click('#audio-toggle');
+
+    // Every other way out ends the tracks and stops sending.
+    const stopsOn = async (name, trigger, { restore, error, noEnd } = {}) => {
+      h = await hold();
+      await trigger();
+      const stopped = await s.until(`${idle}&&${ended}`, 4000);
+      ok(`${name} ends the tracks and stops sending`, h.sending && stopped && (await quiet()));
+      if (error) ok(`${name} explains what happened`, await s.until(`vis($('error'))&&${error}.test($('error').textContent)`, 1000));
+      if (noEnd) ok(`${name} sends no trailing end=1`, (await reqs()).every((x) => x.q.end != '1'));
+      await h.up();
+      if (restore) await s.ev(restore);
+    };
+    const run = (x) => () => s.ev(x);
+    await stopsOn(
+      'hiding the page',
+      run(`(Object.defineProperty(document,'hidden',{get:()=>true,configurable:true}),document.dispatchEvent(new Event('visibilitychange')),1)`),
+      { restore: `(delete document.hidden,document.dispatchEvent(new Event('visibilitychange')),1)` },
+    );
+    await stopsOn('window blur', run(`(window.dispatchEvent(new Event('blur')),1)`));
+    await stopsOn('switching to Recordings', run(`(q('[data-v=v-rpi]').click(),1)`), {
+      restore: `(q('[data-v=v-cam]').click(),1)`,
+    });
+    await stopsOn('starting a camera operation', run(`(window.__op=cam.beginOp('clip','Testing'),1)`), {
+      restore: `(cam.endOp(__op),1)`,
+    });
+    await stopsOn('a live picture error', run(`($('live').dispatchEvent(new Event('error')),1)`));
+    await stopsOn('pagehide', run(`(window.dispatchEvent(new Event('pagehide')),1)`), {
+      restore: `(cam.parked=false,cam.syncAll(),1)`,
+    });
+    await stopsOn('409 no-live', () => s.ctl({ talk_busy: 0, fail: { '/talk': 409 } }), { error: `/needs live video/`, noEnd: true });
+    await s.ctl({ fail: {} });
+    await stopsOn('503 talk-busy', () => s.ctl({ talk_busy: 1 }), { error: `/Someone else is talking/`, noEnd: true });
+    await stopsOn('429 too-long', () => s.ctl({ talk_429: 1 }), { error: `/Talk limit reached/`, noEnd: true });
+    await stopsOn('a server error', () => s.ctl({ fail: { '/talk': 500 } }), { error: `/HTTP 500/` });
+    await s.ctl({ fail: {} });
+    await stopsOn('only dropped packets for a second', () => s.ctl({ talk_drop: 1 }), { error: `/camera is not receiving/` });
+    await s.ctl({ talk_drop: 0 });
+    // On a slow device the click can arrive well after the release.
+    ok(
+      'a late click after a press is not taken for a tap',
+      await s.ev(
+        `(async()=>{const b=$('talk'),fire=(t)=>b.dispatchEvent(new PointerEvent(t,{pointerId:77,bubbles:true,button:0}));$('toast').textContent='';fire('pointerdown');await new Promise(r=>setTimeout(r,350));fire('pointerup');await new Promise(r=>setTimeout(r,60));b.click();return $('toast').textContent!=='Hold the button to talk'})()`,
+      ),
+    );
+    await W(600);
+    await s.ev(`(talk.MAX_HOLD_MS=600,1)`);
+    await stopsOn('the hold limit', async () => {});
+    ok('the hold limit says to hold again', await s.ev(`$('toast').textContent==='Stopped after 30 s. Hold again to keep talking.'`));
+    await s.ev(`(talk.MAX_HOLD_MS=30000,1)`);
+    await stopsOn('losing the microphone', run(`(__tracks[0].dispatchEvent(new Event('ended')),1)`));
+
+    // A prior hold's draining end=1 is cancelled if live goes while the next mic opens.
+    await streaming();
+    await reset();
+    await s.ev(`(talk.upload=null,1)`);
+    await s.ctl({ slow: { '/talk': 0.8 } });
+    const up1 = await press();
+    const draining = (await s.until(`talk.state==='talking'`)) && (await reqUntil((l) => l.length > 0));
+    await up1();
+    ok(
+      'a slow release leaves end=1 draining',
+      draining && (await reqUntil((l) => l.some((x) => x.q.end === '1'))),
+    );
+    await s.ev(`(navigator.mediaDevices.getUserMedia=c=>new Promise(()=>{}),1)`);
+    const up2 = await press();
+    await s.until(`talk.state==='opening'`);
+    const cancelMs = await s.ev(
+      `(async()=>{const d=talk.upload.done,t=performance.now();talk.stop('live-error');await d;return Math.round(performance.now()-t)})()`,
+    );
+    ok(`live stop during opening cancels the prior upload (${cancelMs} ms)`, cancelMs < 400);
+    await up2();
+    await s.ev(`(navigator.mediaDevices.getUserMedia=c=>__gum(c),1)`);
+    await s.ctl({ slow: {} });
+    await streaming();
+    await reset();
+
+    // Keyboard hold.
+    const space = (type) =>
+      s.cmd('Input.dispatchKeyEvent', {
+        type,
+        key: ' ',
+        code: 'Space',
+        windowsVirtualKeyCode: 32,
+        ...(type == 'keyDown' ? { text: ' ' } : {}),
+      });
+    await s.ev(`($('talk').focus(),1)`);
+    await space('keyDown');
+    const keySending = await reqUntil((l) => l.length > 0);
+    await space('keyUp');
+    ok('holding Space talks and releasing it stops', keySending && (await s.until(`${idle}&&${ended}`)));
+    ok('keyboard release sends end=1 and no toast', (await reqUntil((l) => l.some((x) => x.q.end == '1'))) && (await s.ev(`!vis($('toast'))`)));
+
+    // Without AudioWorklet the older capture node does the same job.
+    await s.ev(`(Object.defineProperty(AudioContext.prototype,'audioWorklet',{get:()=>undefined,configurable:true}),1)`);
+    h = await hold();
+    const older = await s.ev(`talk.nodes.some((n)=>n instanceof ScriptProcessorNode)`);
+    await W(600);
+    await h.up();
+    st = await s.ctl();
+    ok(
+      `fallback capture sends audio without AudioWorklet (${st.talk_bytes} B)`,
+      h.sending && older && st.talk_chunks.some((c) => c.peak > 500),
+    );
+    await s.ev(`(delete AudioContext.prototype.audioWorklet,1)`);
+
+    // The downsampler keeps length and shape across uneven blocks.
+    for (const inRate of [48000, 44100]) {
+      const r = await s.ev(`(()=>{const out=[],push=talkDownsampler(${inRate},8000,160,b=>out.push(...b));
+        const x=new Float32Array(${inRate});for(let i=0;i<x.length;i++)x[i]=.5*Math.sin(2*Math.PI*440*i/${inRate});
+        for(let i=0,n=0;i<x.length;n++){const k=[128,4096,1,333][n%4];push(x.subarray(i,i+k));i+=k}
+        let worst=0;out.forEach((v,i)=>{worst=Math.max(worst,Math.abs(v/32768-.5*Math.sin(2*Math.PI*440*i/8000)))});
+        return {n:out.length,worst}})()`);
+      ok(`${inRate} Hz downsamples to 8 kHz (n=${r.n}, worst=${r.worst.toFixed(4)})`, r.n >= 7840 && r.n <= 8000 && r.worst < 0.01);
+    }
+
+    // The toolbar still fits with the new button.
+    for (const [w, ht, mobile] of [
+      [721, 800, false],
+      [390, 844, true],
+    ]) {
+      await s.cmd('Emulation.setDeviceMetricsOverride', { width: w, height: ht, deviceScaleFactor: 1, mobile });
+      if (!mobile) await s.ev(`($('settings').hidden&&$('cfg-toggle').click(),1)`);
+      else await s.ev(`($('settings').hidden||$('settings-close').click(),1)`);
+      await W(200);
+      const fit = await s.ev(`(()=>{const t=q('.tools'),r=e=>e.getBoundingClientRect(),limit=${mobile}?innerWidth:r($('settings')).left;
+        const b=qa('.tools .btn').map(r);return {inner:innerWidth,limit,right:Math.max(...b.map(x=>x.right)),left:Math.min(...b.map(x=>x.left)),
+        scroll:t.scrollWidth,client:t.clientWidth,doc:document.documentElement.scrollWidth,stageLeft:r(q('.stage')).left}})()`);
+      ok(
+        `toolbar fits at ${w}px${mobile ? '' : ' with Settings open'} ${JSON.stringify(fit)}`,
+        fit.inner == w && fit.right <= fit.limit && fit.left >= fit.stageLeft && fit.scroll <= fit.client && fit.doc <= w,
+      );
+      await s.shot('talk-' + w);
+    }
   },
 };
 const names = Object.keys(G).filter((k) => !only || only.split(',').includes(k));

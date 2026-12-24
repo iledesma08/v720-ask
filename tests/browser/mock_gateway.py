@@ -24,6 +24,11 @@ def reset():
         slow={},
         saved=0,
         audio_tone=0,
+        talk_busy=0,
+        talk_drop=0,
+        talk_429=0,
+        talk_bytes=0,
+        talk_chunks=[],
         settings={
             "facewatch_enabled": True,
             "facewatch_interval_sec": 20.0,
@@ -117,6 +122,45 @@ class Q(BaseHTTPRequestHandler):
     def gone(self):
         return bool(select.select([self.connection], [], [], 0)[0])
 
+    def talk(self, q, body):
+        """Same checks and replies as the gateway's /talk; nothing is played."""
+        h = self.headers
+        kind = (h.get("Content-Type") or "").split(";")[0].strip().lower()
+        if kind != "application/octet-stream":
+            return self.out(415, {"error": "bad-content-type"})
+        if h.get("Sec-Fetch-Site") not in (None, "same-origin"):
+            return self.out(403, {"error": "cross-site"})
+        if h.get("Content-Length") is None:
+            return self.out(411, {"error": "length-required"})
+        n = len(body)
+        if n > 16000:
+            return self.out(413, {"error": "too-large"})
+        if n % 2 or (not n and not (q.get("id") and q.get("end") == "1")):
+            return self.out(400, {"error": "bad-length"})
+        if n == 0 and q.get("end") == "1" and q.get("id"):
+            return self.out(200, {"sent": 0, "dropped": 0, "ended": True})
+        if not S["live"]:
+            return self.out(409, {"error": "no-live"})
+        if S["talk_busy"]:
+            return self.out(503, {"error": "talk-busy"})
+        if S["talk_429"]:
+            return self.out(429, {"error": "too-long"})
+        with L:
+            S["talk_bytes"] += n
+            S["talk_chunks"].append(
+                {
+                    "id": q.get("id"),
+                    "bytes": n,
+                    "end": q.get("end") == "1",
+                    "peak": max(map(abs, struct.unpack(f"<{n // 2}h", body)), default=0),
+                    "t": round(time.time() * 1000),
+                }
+            )
+        packets = -(-n // 1280)
+        if S["talk_drop"]:
+            return self.out(200, {"sent": 0, "dropped": packets})
+        return self.out(200, {"sent": packets, "dropped": 0})
+
     def camera(self, wait=2.0):
         end = time.time() + wait
         while S["live"] and time.time() < end:
@@ -177,7 +221,17 @@ class Q(BaseHTTPRequestHandler):
                 S["settings"].update(d["set"])
             if "drop" in d:
                 S["shots"].pop(d["drop"], None)
-            for k in ("fail", "slow", "dates", "shots", "audio_tone", "sd_flaw"):
+            for k in (
+                "fail",
+                "slow",
+                "dates",
+                "shots",
+                "audio_tone",
+                "sd_flaw",
+                "talk_busy",
+                "talk_drop",
+                "talk_429",
+            ):
                 if k in d:
                     S[k] = d[k]
             if "add" in d:
@@ -190,6 +244,7 @@ class Q(BaseHTTPRequestHandler):
             if d.get("clear"):
                 log.clear()
                 CONF.clear()
+                S.update(talk_bytes=0, talk_chunks=[])
             return self.out(
                 200,
                 {
@@ -198,6 +253,8 @@ class Q(BaseHTTPRequestHandler):
                     "settings": S["settings"],
                     "shots": list(S["shots"]),
                     "conflicts": list(CONF),
+                    "talk_bytes": S["talk_bytes"],
+                    "talk_chunks": list(S["talk_chunks"]),
                 },
             )
         if r.startswith("/dev/"):
@@ -208,7 +265,12 @@ class Q(BaseHTTPRequestHandler):
                     "p": r,
                     "q": q,
                     "live": S["live"],
-                    "body": body.decode(),
+                    # Talk bodies are audio: log their size only.
+                    **(
+                        {"body": "", "body_len": len(body)}
+                        if r.endswith("/talk")
+                        else {"body": body.decode("utf-8", "replace")}
+                    ),
                 }
             )
         for k, v in list(S["slow"].items()):
@@ -326,6 +388,8 @@ class Q(BaseHTTPRequestHandler):
                 }
             )
             return
+        if r == "/dev/ap-camera/talk" and m == "POST":
+            return self.talk(q, body)
         now = datetime.now().strftime("%Y%m%d-%H%M%S")
         if r == "/dev/ap-camera/snapshot":
             n = f"ap-camera-{now}-manual.jpg"
