@@ -171,6 +171,7 @@ class _TalkServer(unittest.TestCase):
         self.clock = FakeClock()
         self.lines = []
         self.outq = 0
+        self.playing_on = False     # True: talk() returns while it plays
         self.install()
         self.sock = FakeSock(self.clock)
         ag._live_register(self.sock)
@@ -224,9 +225,14 @@ class _TalkServer(unittest.TestCase):
         query = f"?id={talk_id}" if talk_id else "?"
         if end:
             query += "&end=1"
-        return self.request(path=TALK + query,
-                            body=chunk() if body is None else body,
-                            headers=headers)
+        reply = self.request(path=TALK + query,
+                             body=chunk() if body is None else body,
+                             headers=headers)
+        # A piece that is not the last is answered before it plays.
+        with ag._talk._lock:
+            self.assertTrue(ag._talk._lock.wait_for(
+                lambda: not ag._talk._in_flight or self.playing_on, 5.0))
+        return reply
 
 
 class AccessTest(_TalkServer):
@@ -294,7 +300,7 @@ class AccessTest(_TalkServer):
         self.assertEqual(self.talk(body=bytes(16002)),
                          (413, {"error": "too-large"}))
         self.assertEqual(self.sock.sent, [])
-        self.assertEqual(self.talk(body=bytes(16000))[1],
+        self.assertEqual(self.talk(None, bytes(16000))[1],
                          {"sent": 13, "dropped": 0})
 
     def test_stalled_body_times_out(self):
@@ -341,7 +347,7 @@ class LiveSessionTest(_TalkServer):
         ag._live_register(other)
         # Within _TALK_IDLE_SEC and without end=1, the dead session's run is
         # stale: a different talker claims the new session at once...
-        self.assertEqual(self.talk("b"), (200, {"sent": 1, "dropped": 0}))
+        self.assertEqual(self.talk("b")[0], 200)
         self.assertEqual(len(other.sent), 1)
         # ...while the owner of a stale run is told there is no live session.
         third = FakeSock()
@@ -354,7 +360,7 @@ class LiveSessionTest(_TalkServer):
 
     def test_live_ending_mid_request_stops_the_sending(self):
         self.sock.on_send = lambda: ag._live_register(None)
-        self.assertEqual(self.talk(body=chunk(5)),
+        self.assertEqual(self.talk(None, body=chunk(5)),
                          (409, {"error": "no-live"}))
         self.assertEqual(len(self.sock.sent), 1)
         self.assertEqual(len(self.lines), 1)
@@ -363,7 +369,7 @@ class LiveSessionTest(_TalkServer):
     def test_live_replaced_during_a_pacing_sleep(self):
         other = FakeSock()
         self.clock.on_sleep = lambda: ag._live_register(other)
-        self.assertEqual(self.talk(body=chunk(5)),
+        self.assertEqual(self.talk(None, body=chunk(5)),
                          (409, {"error": "no-live"}))
         self.assertEqual((len(self.sock.sent), other.sent), (1, []))
 
@@ -374,7 +380,8 @@ class LiveSessionTest(_TalkServer):
             with patch.object(ag, "_live_clear_if",
                               wraps=ag._live_clear_if) as clear:
                 self.install()
-                self.assertEqual(self.talk(), (409, {"error": "no-live"}))
+                self.assertEqual(self.talk(None),
+                                 (409, {"error": "no-live"}))
             clear.assert_called_once_with(dead)
             self.assertIsNone(ag._live_get())
 
@@ -404,18 +411,89 @@ class OwnershipTest(_TalkServer):
         first = []
         thread = threading.Thread(
             target=lambda: first.append(self.talk("a", chunk(2))))
+        self.playing_on = True
         thread.start()
         try:
             self.assertTrue(sleeping.wait(5.0))
             started = time.monotonic()
-            for talk_id in ("b", "a", None):
+            for talk_id in ("b", None):
                 self.assertEqual(self.talk(talk_id),
                                  (503, {"error": "talk-busy"}), talk_id)
             self.assertLess(time.monotonic() - started, 2.0)
         finally:
             resume.set()
             thread.join(5.0)
-        self.assertEqual(first, [(200, {"sent": 2, "dropped": 0})])
+        self.assertEqual(first, [(200, {"sent": 0, "dropped": 0})])
+        with ag._talk._lock:
+            ag._talk._lock.wait_for(lambda: not ag._talk._in_flight, 5.0)
+        self.assertEqual(len(self.sock.sent), 2)
+
+    def pause(self):
+        """Hold the talk inside its first pacing sleep. (sleeping, resume)"""
+        sleeping, resume = threading.Event(), threading.Event()
+
+        def hold():
+            sleeping.set()
+            resume.wait(5.0)
+
+        self.clock.on_sleep = hold
+        self.addCleanup(resume.set)
+        self.playing_on = True
+        return sleeping, resume
+
+    def later(self, *args, **kwargs):
+        out = []
+        thread = threading.Thread(
+            target=lambda: out.append(self.talk(*args, **kwargs)), daemon=True)
+        thread.start()
+        return thread, out
+
+    def test_next_piece_can_travel_while_one_plays(self):
+        sleeping, resume = self.pause()
+        self.assertEqual(self.talk("a", chunk(3)),
+                         (200, {"sent": 0, "dropped": 0}))
+        self.assertTrue(sleeping.wait(5.0))
+        second, reply = self.later("a", chunk(3), end=True)
+        second.join(0.3)
+        self.assertEqual(reply, [])  # it waits for its turn
+        resume.set()
+        second.join(5.0)
+        self.assertEqual(reply, [(200, {"sent": 3, "dropped": 0})])
+        gaps = [b - a for a, b in zip(self.sock.times, self.sock.times[1:])]
+        self.assertEqual([round(g, 6) for g in gaps], [0.08] * 5)
+
+    def test_reply_counts_the_piece_before(self):
+        self.talk("a", chunk(3))
+        self.assertEqual(self.talk("a"), (200, {"sent": 3, "dropped": 0}))
+
+    def test_new_talk_waits_for_the_last_piece_of_an_ended_one(self):
+        sleeping, resume = self.pause()
+        self.talk("a", chunk(3))
+        self.assertTrue(sleeping.wait(5.0))
+        self.talk("a", b"", end=True)
+        second, reply = self.later("b")
+        second.join(0.3)
+        self.assertEqual(reply, [])
+        resume.set()
+        second.join(5.0)
+        self.assertEqual(reply[0][0], 200)
+
+    def test_piece_cancelled_while_waiting_is_not_played(self):
+        sleeping, resume = self.pause()
+        self.talk("a", chunk(3))
+        self.assertTrue(sleeping.wait(5.0))
+        body = chunk(3, 77)
+        with socket.create_connection(self.server.server_address) as conn:
+            conn.sendall(f"POST {TALK}?id=a HTTP/1.1\r\nHost: x\r\n"
+                         "Content-Type: application/octet-stream\r\n"
+                         f"Content-Length: {len(body)}\r\n\r\n".encode() + body)
+            time.sleep(0.2)
+        self.talk("a", b"", end=True)
+        resume.set()
+        self.playing_on = False
+        self.assertEqual(self.talk("b")[0], 200)  # not held by the old talk
+        self.assertNotIn(g711.pcm_to_talk_packets(chunk(1, 77))[0],
+                         self.sock.sent)
 
     def test_idle_talker_loses_the_lock(self):
         self.talk("a")
@@ -452,7 +530,8 @@ class OwnershipTest(_TalkServer):
     def test_end_while_the_last_chunk_is_still_playing(self):
         ended = []
         self.clock.on_sleep = lambda: ended.append(ag._talk.end("a"))
-        self.assertEqual(self.talk("a", chunk(2))[1]["sent"], 2)
+        self.talk("a", chunk(2))
+        self.assertEqual(len(self.sock.sent), 2)
         self.clock.on_sleep = None
         self.assertTrue(ended and all(ended))
         self.assertEqual(self.talk("b")[0], 200)
@@ -520,13 +599,14 @@ class PacingTest(_TalkServer):
 
     def test_backlog_drops_packets(self):
         self.outq = 4097
-        self.assertEqual(self.talk("a", chunk(3))[1],
+        self.talk("a", chunk(3))
+        self.assertEqual(self.talk("a", chunk(2))[1],
                          {"sent": 0, "dropped": 3})
         self.assertEqual(self.sock.sent, [])
         self.outq = 4096
         self.assertEqual(self.talk("a", end=True)[1],
                          {"sent": 1, "dropped": 0})
-        self.assertIn("sent=1, dropped=3", self.lines[0])
+        self.assertIn("sent=1, dropped=5", self.lines[0])
 
 
 class OutqTest(unittest.TestCase):

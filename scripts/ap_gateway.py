@@ -1574,6 +1574,7 @@ _TALK_MAX_BODY = 16000      # 1 s of 8 kHz s16le
 _TALK_READ_TIMEOUT = 2.0
 _TALK_MAX_OUTQ = 4096       # about 0.5 s of A-law not yet taken by the camera
 _TALK_IDLE_SEC = 1.0
+_TALK_TURN_SEC = 2.0        # longest piece takes 1 s to play
 _TALK_MAX_SEC = 60.0
 _TALK_COOLDOWN_SEC = 5.0
 
@@ -1613,6 +1614,7 @@ class _TalkRun:
         self.started = self.last_seen = self.next_due = now
         self.sent = 0
         self.dropped = 0
+        self.last = {"sent": 0, "dropped": 0}   # its latest finished piece
 
 
 class _Talk:
@@ -1635,7 +1637,7 @@ class _Talk:
         self._clear_live = clear_live_fn or (lambda sock: _live_clear_if(sock))
         # print: the gateway runs its loggers at WARNING.
         self._log = log_fn or (lambda line: print(line, flush=True))
-        self._lock = threading.Lock()
+        self._lock = threading.Condition()
         self._run = None
         self._in_flight = False
         self._end_requested = False
@@ -1651,16 +1653,22 @@ class _Talk:
         return self._in_flight \
             or self._clock() - self._last_audio < _TALK_IDLE_SEC
 
-    def play(self, talk_id, pcm: bytes, gone, end: bool = False) -> dict:
+    def play(self, talk_id, pcm: bytes, gone, end: bool = False,
+             accepted=None) -> dict:
         """Send `pcm` to the camera in real time; returns once it is sent.
 
-        `gone()` true means the caller left. Raises _TalkError.
+        `gone()` true means the caller left. `accepted(counts)` is called when
+        this piece's turn comes, with the counts of the piece before it, so
+        the caller can fetch the next one while this one plays.
+        Raises _TalkError.
         """
         run = self._claim(talk_id or None)
         sent = dropped = 0
         next_due = run.next_due
         finished = True
         try:
+            if accepted is not None and not gone():
+                accepted(run.last)
             for packet in pcm_to_talk_packets(pcm):
                 if gone():
                     break
@@ -1692,6 +1700,8 @@ class _Talk:
                 run.next_due = next_due
                 run.sent += sent
                 run.dropped += dropped
+                run.last = {"sent": sent, "dropped": dropped}
+                self._lock.notify_all()
                 if finished or self._end_requested:
                     self._finish()
         return {"sent": sent, "dropped": dropped}
@@ -1716,6 +1726,14 @@ class _Talk:
         if sock is None:
             raise _TalkError(409, "no-live")
         with self._lock:
+            # The next piece of the same talk, or a new talk while the last
+            # piece of an ended one plays, waits for its turn.
+            self._lock.wait_for(
+                lambda: not (self._in_flight and self._run is not None
+                             and (self._end_requested
+                                  or talk_id is not None
+                                  and talk_id == self._run.id)),
+                _TALK_TURN_SEC)
             now = self._clock()
             if now < self._cooldown_until:
                 raise _TalkError(429, "too-long")
@@ -2270,6 +2288,10 @@ class Handler(BaseHTTPRequestHandler):
         ?id= ties the chunks of one press together; end=1 marks the last
         one, or releases the talker lock when the body is empty. A request
         with no id is a complete talk.
+
+        A piece that is not the last is answered when its turn to play comes,
+        with the counts of the piece before it. The next one can then travel
+        while it plays, and a slow link leaves no holes.
         """
         def reply(code, obj):
             body = json.dumps(obj).encode()
@@ -2329,11 +2351,31 @@ class Handler(BaseHTTPRequestHandler):
         if len(pcm) != length:
             reply(400, {"error": "bad-length"})
             return
+        answered = []
+
+        def gone():
+            # Once answered, the caller closes this connection as usual.
+            return not answered and (
+                self.wfile.closed or _conn_closed(self.connection))
+
         try:
-            result = _talk.play(
-                talk_id, pcm,
-                lambda: self.wfile.closed or _conn_closed(self.connection),
-                end=end)
+            if talk_id and not end:
+
+                def accepted(counts):
+                    answered.append(True)
+                    try:
+                        reply(200, counts)
+                    except (OSError, ValueError):
+                        pass  # the caller left; it says so with end=1
+
+                try:
+                    _talk.play(talk_id, pcm, gone, accepted=accepted)
+                except _TalkError:
+                    if not answered:
+                        raise
+                    # The next piece is refused for the same reason.
+                return
+            result = _talk.play(talk_id, pcm, gone, end=end)
         except _TalkError as exc:
             result, code = {"error": exc.error}, exc.status
         else:
