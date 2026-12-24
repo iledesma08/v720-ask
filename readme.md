@@ -33,7 +33,8 @@ snapshots over `192.168.169.1:6123`.
 - **Robustness**: single viewer at a time (every session closes video on
   release), auto-reconnect with backoff, drain-resync against wedged control,
   retransmission confirms every ~100 ms, orphan temp-file sweep on boot.
-  Live view retries at most three times on its own, then shows Reload live.
+  Live view retries three times quickly, then about every 10 seconds while the
+  camera is free, so the picture comes back by itself.
   A frozen viewer loses the camera after 15 seconds, and a background tab
   gives it back after a minute unless sound is on.
 - systemd unit + Nginx Proxy Manager route with auth (e.g. `http://camara.lan/`)
@@ -200,7 +201,8 @@ follow-up, not part of this setup.
   `503 camera busy` straight away. Live, clips, grabs and SD downloads
   serialize on one lock; whoever arrives second waits, or skips with a log
   line. Close other viewers/tabs first. If live video does
-  not start, the page retries at most three times, then use Reload live.
+  not start, the page keeps trying about every 10 seconds; Reload live tries
+  at once.
 - **No live sound**: sound needs an active live feed. Press Reload live, then
   turn sound on. If the page says audio needs live, the live feed is not
   running.

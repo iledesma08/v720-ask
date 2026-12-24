@@ -85,7 +85,7 @@ reconnects. If video from the camera stops for more than about 2 seconds,
 the last picture stays on screen, the status changes from Live to "Picture
 paused" and a caption counts the time. Most pauses end on their own. After
 12 seconds without video the gateway reconnects to the camera; if the camera
-stays away, it keeps trying for several minutes. If the page cannot connect, it retries at most three times, then shows Reload live.
+stays away, it keeps trying for several minutes. If the page cannot connect, it retries three times quickly, then about every 10 seconds while the camera is free. Reload live tries at once.
 
 Hold the microphone button (or hold Space/Enter when it has focus) while
 live video is running to talk through the camera's speaker over the existing
@@ -156,7 +156,7 @@ picture, and settings fill the screen.
 ## 7. Notes
 
 - **One viewer at a time:** a second `/live` responds `503 camera busy`.
-  The page shows "Live feed unavailable"; press Reload live once it is freed.
+  The page shows "Live feed unavailable"; the picture starts by itself within about 10 seconds of it being freed.
 - Each session closes video (`code 0`) when the client drops (see #10); if you see
   `502 no frame in time`: physical camera reset + one retry.
 - **AdGuard (port 53) reserved** for the future STA mode (see #8):

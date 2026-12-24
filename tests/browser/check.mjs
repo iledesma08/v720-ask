@@ -448,7 +448,7 @@ const G = {
   async retry(s, ok) {
     await s.ctl({ fail: { '/live': 503 } });
     await s.open();
-    await W(9500);
+    await s.until(`cam.liveState=='failed'`, 9500);
     const a = (await s.ctl()).log.filter((x) => x.p.endsWith('/live')).length;
     ok('initial try plus 3 retries, got ' + a, a == 4);
     await s.shot('offline');
@@ -457,6 +457,26 @@ const G = {
     await s.ev(`$('reload-live').click()`);
     await W(1000);
     ok('Reload recovers', (await s.ctl()).live == 1);
+
+    // The camera comes back by itself: so must the picture.
+    const lives = async () => (await s.ctl()).log.filter((x) => x.p.endsWith('/live')).length;
+    await s.ctl({ fail: { '/live': 503 } });
+    await s.ev(`$('reload-live').click()`);
+    ok('gives up again', await s.until(`cam.liveState=='failed'`, 9000));
+    const before = await lives();
+    await s.ev(`pollState()`);
+    await W(400);
+    ok('a later status check tries once more', (await lives()) == before + 1);
+    ok(
+      'failed try keeps the explanation on screen',
+      await s.ev(`vis($('live-state'))&&vis($('live-retry-btn'))&&!vis($('live'))`),
+    );
+    await s.ctl({ fail: {} });
+    ok(
+      'live comes back without a click',
+      (await s.until(`cam.liveState=='streaming'&&vis($('live'))`, 13000)) && (await s.ctl()).live == 1,
+    );
+    ok('no camera conflicts', !(await s.ctl()).conflicts.length);
   },
   async ptz(s, ok) {
     await s.open();
@@ -870,12 +890,16 @@ const G = {
     await W(900);
     const b = (await s.ctl()).log.filter((x) => x.p.endsWith('/ptz')).length;
     ok(`stops without pointer capture (${a},${b})`, a == b && a >= 1);
-    await s.ctl({ clear: 1 });
+    // Timed in the page: arrival times at the server also include delivery delays.
+    await s.ev(
+      `(window.__sent=[],window.__f=fetch,window.fetch=(u,o)=>{if(/\\/ptz\\?/.test(u))__sent.push(performance.now());return __f(u,o)},1)`,
+    );
     await s.click('#pad [data-dir="1"]');
     await s.click('#pad [data-dir="2"]');
     await W(1200);
-    const l = (await s.ctl()).log.filter((x) => x.p.endsWith('/ptz'));
-    ok('quick opposite taps do not overlap', l.length == 2 && l[1].t - l[0].t >= 195);
+    const l = await s.ev(`(window.fetch=__f,__sent)`),
+      gap = Math.round(l[1] - l[0]);
+    ok(`quick opposite taps do not overlap (${l.length} moves, ${gap} ms apart)`, l.length == 2 && gap >= 195);
     await s.ctl({ clear: 1 });
     await s.ev(`(q('#pad [data-dir="3"]').click(),1)`);
     await W(700);

@@ -578,6 +578,15 @@ var cam = {
     liveEl.src = 'dev/' + UID + '/live?nocache=' + Date.now();
   },
 
+  /* After the retries ran out: one quiet try per status check while the camera
+     is free. liveState stays 'failed', so the message stays until a picture
+     arrives. */
+  resumeLive: function () {
+    if (this.liveState !== 'failed' || this.gatewayBusy || this.parked || activeView !== 'v-cam' ||
+        this.ops.length || liveEl.getAttribute('src')) { return; }
+    liveEl.src = 'dev/' + UID + '/live?nocache=' + Date.now();
+  },
+
   /* A background tab gives the camera back, or automatic recording never runs.
      Listening counts as watching. */
   watchHidden: function () {
@@ -629,8 +638,8 @@ var cam = {
       liveEl.hidden = true;
       $('live-state-title').textContent = this.gatewayFound === false ? 'Camera offline' : 'Live feed unavailable';
       $('live-state-msg').textContent = this.gatewayFound === false
-        ? 'Could not reach the camera. Check power and connection, then reload.'
-        : 'Could not connect after 3 attempts. Close other camera viewers, then reload.';
+        ? 'Could not reach the camera. Check power and connection. The picture comes back by itself.'
+        : 'The camera is not answering or someone else is watching. The picture comes back by itself.';
       $('live-retry-btn').hidden = false;
       liveStateEl.hidden = false;
       return;
@@ -658,7 +667,7 @@ var cam = {
     if (this.gatewayBusy) {
       if (this.gatewayBusy === 'live') {
         if (activeView === 'v-cam' && this.liveState === 'streaming') { setDot(paused ? 'busy' : 'live', paused ? 'Picture paused' : 'Live'); }
-        else if (activeView === 'v-cam' && this.liveState === 'connecting') { setDot('busy', 'Connecting'); }
+        else if (activeView === 'v-cam' && (this.liveState === 'connecting' || liveEl.getAttribute('src'))) { setDot('busy', 'Connecting'); }
         else { setDot('busy', 'In use by another viewer'); }
       } else {
         setDot('busy', BUSY_LABELS[this.gatewayBusy] || ('Camera busy (' + this.gatewayBusy + ')'));
@@ -706,6 +715,7 @@ function pollState() {
       cam.gatewayFound = !!found;
       cam.gatewayBusy = found ? found.busy : null;
       if (found && found.version) { $('cfg-version').textContent = 'Gateway version ' + found.version; }
+      if (found) { cam.resumeLive(); }
       cam.syncAll();
       return found;
     },
