@@ -87,6 +87,13 @@ paused" and a caption counts the time. Most pauses end on their own. After
 12 seconds without video the gateway reconnects to the camera; if the camera
 stays away, it keeps trying for several minutes. If the page cannot connect, it retries three times quickly, then about every 10 seconds while the camera is free. Reload live tries at once.
 
+Reduce noise, under Live sound in Settings, is on by default. It removes the
+deep rumble and the ticking of the camera's own Wi-Fi radio (below about
+300 Hz) and turns down steady noise such as hiss. Steady real sounds, like a
+fan or rain, also get quieter. Turn it off to hear everything the camera
+sends. The choice applies at once and is kept on that device; recordings are
+not filtered.
+
 Hold the microphone button (or hold Space/Enter when it has focus) while
 live video is running to talk through the camera's speaker over the existing
 live session. Live sound mutes locally while you talk and resumes shortly

@@ -12,6 +12,7 @@ snapshots over `192.168.169.1:6123`.
   H.264 clips, and live sound (`scripts/ap_gateway.py` on LAN port `8090`).
   Sound is off until you turn it on. It shares the live session, so it needs
   no second camera connection.
+  Reduce noise in Settings (on by default) filters what you hear, not recordings.
 - **Hold-to-talk**: hold the microphone button on the Live tab to speak
   through the camera's speaker over the active live session (requires HTTPS
   or localhost; see [`docs/npm-cam-route.md`](docs/npm-cam-route.md)).
